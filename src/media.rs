@@ -252,7 +252,7 @@ pub fn warm_thumbnails(base_dir: &Path, wall_dir: &Path) -> (usize, usize) {
         for entry in rd.flatten() {
             let fname = entry.file_name();
             let s = fname.to_string_lossy();
-            if s.starts_with("applied_wallpaper_") || s.starts_with("lockscreen_target.") {
+            if s.starts_with("applied_wallpaper_") || s.starts_with("lockscreen_target") {
                 continue;
             }
             if s.ends_with(".jpg") && !valid_thumbs.contains(&fname) {
@@ -354,22 +354,79 @@ pub fn prepare_system_apply_path(base_dir: &Path, src: &Path) -> Result<PathBuf,
     Ok(staged)
 }
 
-/// Copies the staged image to a dedicated file for async Lock Screen sync so rapid switches cannot race.
+/// Copies or converts the image to a uniquely named JPEG/PNG for async Lock Screen sync.
+/// A fresh path on every switch prevents Windows' Lock Screen cache (OriginalFile_*)
+/// from reusing stale images when a static filename is overwritten.
 pub fn prepare_lockscreen_copy(base_dir: &Path, staged_path: &Path) -> PathBuf {
+    let thumbs_dir = base_dir.join("thumbs");
+    let _ = std::fs::create_dir_all(&thumbs_dir);
+
+    let now = std::time::SystemTime::now();
+    let ms = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if !s.starts_with("lockscreen_target") {
+                continue;
+            }
+            let is_legacy = s.starts_with("lockscreen_target.");
+            let is_old = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|age| age.as_secs() >= 5)
+                .unwrap_or(true);
+            if is_legacy || is_old {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    if let Ok(reader) = image::ImageReader::open(staged_path) {
+        if let Ok(reader) = reader.with_guessed_format() {
+            match reader.format() {
+                Some(image::ImageFormat::Jpeg) => {
+                    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.jpg"));
+                    if std::fs::copy(staged_path, &dst).is_ok() {
+                        return dst;
+                    }
+                }
+                Some(image::ImageFormat::Png) => {
+                    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.png"));
+                    if std::fs::copy(staged_path, &dst).is_ok() {
+                        return dst;
+                    }
+                }
+                _ => {
+                    if let Ok(img) = reader.decode() {
+                        let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.jpg"));
+                        if img.to_rgb8().save_with_format(&dst, image::ImageFormat::Jpeg).is_ok() {
+                            return dst;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let ext = staged_path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or("bmp");
-    let thumbs_dir = base_dir.join("thumbs");
-    let _ = std::fs::create_dir_all(&thumbs_dir);
-    let dst = thumbs_dir.join(format!("lockscreen_target.{ext}"));
+        .unwrap_or("jpg");
+    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.{ext}"));
     if std::fs::copy(staged_path, &dst).is_ok() {
         dst
     } else {
         staged_path.to_path_buf()
     }
 }
-
 /// Resolves the true active desktop wallpaper (respecting external Windows Settings changes).
 pub fn current_wallpaper_path(base_dir: &Path) -> Option<PathBuf> {
     let reg = get_registry_wallpaper_path();
@@ -426,7 +483,52 @@ pub fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
 }
 
 pub fn set_lock_screen(path: &Path) -> Result<(), String> {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temp_to_remove: Option<PathBuf> = None;
+    let is_prepared = path
+        .file_name()
+        .map(|n| n.to_string_lossy().starts_with("lockscreen_target_"))
+        .unwrap_or(false);
+
+    let target_path = if is_prepared {
+        path.to_path_buf()
+    } else {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let tmp_dir = std::env::temp_dir();
+        let reader = image::ImageReader::open(path)
+            .map_err(|e| format!("open lockscreen image {}: {e}", path.display()))?
+            .with_guessed_format()
+            .map_err(|e| format!("probe lockscreen format {}: {e}", path.display()))?;
+        let staged = match reader.format() {
+            Some(image::ImageFormat::Jpeg) => {
+                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.jpg"));
+                std::fs::copy(path, &dst).map_err(|e| format!("copy lockscreen jpg: {e}"))?;
+                dst
+            }
+            Some(image::ImageFormat::Png) => {
+                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.png"));
+                std::fs::copy(path, &dst).map_err(|e| format!("copy lockscreen png: {e}"))?;
+                dst
+            }
+            _ => {
+                let img = reader
+                    .decode()
+                    .map_err(|e| format!("decode lockscreen image {}: {e}", path.display()))?;
+                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.jpg"));
+                img.to_rgb8()
+                    .save_with_format(&dst, image::ImageFormat::Jpeg)
+                    .map_err(|e| format!("encode lockscreen jpg: {e}"))?;
+                dst
+            }
+        };
+        temp_to_remove = Some(staged.clone());
+        staged
+    };
+
+    let abs = std::fs::canonicalize(&target_path).unwrap_or(target_path);
     let cleaned = abs.to_string_lossy().trim_start_matches(r"\\?\").to_string();
 
     unsafe {
@@ -450,9 +552,11 @@ pub fn set_lock_screen(path: &Path) -> Result<(), String> {
     unsafe {
         CoUninitialize();
     }
+    if let Some(tmp) = temp_to_remove {
+        let _ = std::fs::remove_file(tmp);
+    }
     res
 }
-
 pub fn cover_crop(iw: u32, ih: u32, sw: u32, sh: u32) -> [f32; 4] {
     let (iw, ih, sw, sh) = (
         iw.max(1) as f32,
