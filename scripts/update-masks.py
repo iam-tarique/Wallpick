@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 1:1 pocket-dots Outline masks (<stem>-campo.png & <stem>-linea.png) for wallpick."""
+"""Generate 1:1 pocket-dots Outline masks (<stem>-campo.png & <stem>-linea.png) for Wallpick."""
 import argparse
 import os
 import sys
@@ -76,11 +76,9 @@ def build_masks(img_path: Path, session) -> tuple[np.ndarray, np.ndarray] | None
 
     fg = (alpha >= 128).astype(np.uint8)
     ratio = float(fg.mean())
-    # Skip images with no clear isolated foreground subject (scenery, full-frame textures)
     if ratio < 0.03 or ratio > 0.86:
         return None
 
-    # Clean tiny speckles & holes
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel)
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
@@ -94,7 +92,6 @@ def build_masks(img_path: Path, session) -> tuple[np.ndarray, np.ndarray] | None
     clean_fg = np.zeros_like(fg)
     cv2.drawContours(clean_fg, kept, -1, 1, thickness=cv2.FILLED)
 
-    # Distance transforms: din (inside fg), dout (outside fg)
     din = cv2.distanceTransform(clean_fg, cv2.DIST_L2, 5)
     dout = cv2.distanceTransform(1 - clean_fg, cv2.DIST_L2, 5)
     sd = dout - din
@@ -105,10 +102,9 @@ def build_masks(img_path: Path, session) -> tuple[np.ndarray, np.ndarray] | None
     campo[..., 1] = np.clip((din / din_max) * 255.0 + 0.5, 0, 255).astype(np.uint8)
     campo[..., 2] = np.clip(((sd + SD_RANGE) / (2.0 * SD_RANGE)) * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
-    # Two-pen top-down contour trace parameter `lp` (1..255), spread near silhouette
     lp_seed = np.zeros((mh, mw), dtype=np.uint8)
     for c in kept:
-        pts = c[:, 0, :]  # (N, 2) x,y
+        pts = c[:, 0, :]
         n = len(pts)
         if n < 8:
             continue
@@ -119,28 +115,23 @@ def build_masks(img_path: Path, session) -> tuple[np.ndarray, np.ndarray] | None
         cum = np.concatenate(([0.0], np.cumsum(seg_len[:-1])))
         total = max(float(cum[-1] + seg_len[-1]), 1.0)
         u = cum / total
-        # Two pens start at top (u=0 and u=1) and meet at bottom (u=0.5)
         pen = 1.0 - np.abs(2.0 * u - 1.0)
         vals = np.clip(np.round(pen * 254.0) + 1.0, 1, 255).astype(np.uint8)
         lp_seed[pts[:, 1], pts[:, 0]] = vals
 
-    # Spread contour trace parameter outward/inward to all pixels near the outline
     inv_seed = (lp_seed == 0).astype(np.uint8)
     _, labels = cv2.distanceTransformWithLabels(
         inv_seed, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
     )
     sy, sx = np.nonzero(lp_seed)
     if len(sy) > 0:
-        # labels are 1-based indices into nonzero pixels of (inv_seed == 0)
         flat_vals = lp_seed[sy, sx]
         idx = np.clip(labels - 1, 0, len(flat_vals) - 1)
         line_ch = flat_vals[idx]
-        # Zero out pixels far from the outline
         line_ch[np.abs(sd) > SD_RANGE] = 0
     else:
         line_ch = lp_seed
 
-    # Warped outside arrival order (outwards from subject, roughened with value noise)
     rng = np.random.default_rng(abs(hash(img_path.name)) % (2**32))
     n1 = value_noise(rng, mw, mh, max(mw / 14.0, 12.0))
     n2 = value_noise(rng, mw, mh, max(mw / 36.0, 6.0))
@@ -159,6 +150,11 @@ def build_masks(img_path: Path, session) -> tuple[np.ndarray, np.ndarray] | None
     return campo, linea
 
 
+def save_skipped(skipped_file: Path, skipped_map: dict[str, str]) -> None:
+    lines = sorted(skipped_map.values(), key=str.lower)
+    skipped_file.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-dir", type=Path, required=True)
@@ -172,13 +168,13 @@ def main() -> int:
     masks_dir.mkdir(parents=True, exist_ok=True)
     skipped_file = masks_dir / "skipped.txt"
 
-    skipped: set[str] = set()
+    # Map lowercase filename -> original filename for case-insensitive Windows matching
+    skipped_map: dict[str, str] = {}
     if skipped_file.is_file() and not args.force:
-        skipped = {
-            line.strip()
-            for line in skipped_file.read_text(encoding="utf-8-sig").splitlines()
-            if line.strip()
-        }
+        for line in skipped_file.read_text(encoding="utf-8-sig").splitlines():
+            t = line.strip()
+            if t:
+                skipped_map[t.lower()] = t
 
     files = sorted(
         [p for p in wall_dir.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS],
@@ -188,7 +184,7 @@ def main() -> int:
     for p in files:
         campo = masks_dir / f"{p.stem}-campo.png"
         linea = masks_dir / f"{p.stem}-linea.png"
-        if not args.force and ((campo.is_file() and linea.is_file()) or p.name in skipped):
+        if not args.force and ((campo.is_file() and linea.is_file()) or p.name.lower() in skipped_map):
             continue
         todo.append(p)
 
@@ -210,20 +206,22 @@ def main() -> int:
         try:
             res = build_masks(p, session)
             if res is None:
-                skipped.add(p.name)
+                skipped_map[p.name.lower()] = p.name
+                save_skipped(skipped_file, skipped_map)
                 skip_new += 1
                 print("skipped (no clear foreground subject -> Contagion)")
             else:
                 campo, linea = res
                 Image.fromarray(campo, mode="RGB").save(masks_dir / f"{p.stem}-campo.png")
                 Image.fromarray(linea, mode="RGB").save(masks_dir / f"{p.stem}-linea.png")
-                skipped.discard(p.name)
+                if skipped_map.pop(p.name.lower(), None) is not None:
+                    save_skipped(skipped_file, skipped_map)
                 made += 1
                 print("OK (Outline mask created)")
         except Exception as e:
             print(f"ERROR: {e}")
 
-    skipped_file.write_text("\n".join(sorted(skipped)) + ("\n" if skipped else ""), encoding="utf-8")
+    save_skipped(skipped_file, skipped_map)
     print(f"Done: {made} Outline masks created, {skip_new} added to skipped.txt.")
     return 0
 
