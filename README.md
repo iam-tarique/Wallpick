@@ -13,7 +13,7 @@ Transitions render inside Windows 11's desktop layer (`Progman`), behind open wi
 - `Ctrl + Alt + W` toggles a transparent carousel on the active monitor (0% idle GPU/CPU, pre-cached thumbnails)
 - Type anywhere in the picker to filter wallpapers by filename (`Backspace` to edit, `Esc` to clear then close)
 - **Contagion** (default): 4 px pixel-colony dissolve with palette-derived ember glow
-- **Outline** (requires cutout masks): traces the foreground subject, fills it in, then dissolves the background
+- **Outline** (optional cutout masks): traces the foreground subject, fills it in, then dissolves the background
 - Syncs both desktop wallpaper and Windows Lock Screen (JPG, PNG, WebP, BMP, GIF; handles mismatched extensions)
 - ~1.4 MB single binary with zero registry edits
 
@@ -47,19 +47,29 @@ Copy-Item .\target\release\wallpick.exe .\wallpick.exe
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
+## Adding new wallpapers
+
+1. Drop new `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, or `.gif` files into your `wallpaper_dir` folder (`config.ini`).
+2. Press `Ctrl + Alt + W` — new wallpapers show up immediately (no restart needed).
+3. New wallpapers use **Contagion** automatically. To generate **Outline** cutouts for the new ones, run:
+```powershell
+cd C:\Tools\wallpick
+powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
+```
+
 ## Outline masks (optional)
 
-All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask generated in `masks\`:
+All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in `masks\`:
 
 ```powershell
 cd C:\Tools\wallpick
 powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 ```
 
-- Reads `wallpaper_dir` from `config.ini` and runs `rembg` (`birefnet-general-lite`) in a temporary `%TEMP%` `uv` environment that cleans up automatically on exit.
-- Generates `<name>-campo.png` and `<name>-linea.png` in `masks\`.
-- Wallpapers without an isolated foreground subject are recorded in `masks\skipped.txt` and keep using **Contagion**.
-- Re-running only processes newly added wallpapers (pass `-Force` to regenerate all or `-Limit N` to cap a batch).
+### Requirements & storage
+- **Internet & temporary space:** Requires internet access and temporary disk space (`%TEMP%\wallpick-maskgen`) only while running — `uv` (if not already installed), Python 3.12, `rembg` (`birefnet-general-lite`), and ONNX dependencies are fetched on demand and **deleted automatically on exit**. No permanent Python runtime or global packages are installed.
+- **Permanent space kept:** Only the small `<name>-campo.png` and `<name>-linea.png` mask files in `masks\` (for subject wallpapers) and `masks\skipped.txt` (for non-subject wallpapers that stay on Contagion).
+- **Incremental runs:** Already-masked and already-skipped wallpapers are cached and skipped automatically; pass `-Force` to regenerate everything or `-Limit N` to cap how many new images run in one batch.
 
 ## Controls
 
