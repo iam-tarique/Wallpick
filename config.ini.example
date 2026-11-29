@@ -1,0 +1,8 @@
+# wallpick configuration
+# Leave wallpaper_dir empty or remove it to default to %USERPROFILE%\Pictures\Wallpapers
+wallpaper_dir = %USERPROFILE%\Pictures\Wallpapers
+card_width = 440
+card_height = 248
+card_gap = 26
+duration_ms = 1800
+outline_color = auto

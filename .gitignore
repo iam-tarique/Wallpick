@@ -1,0 +1,9 @@
+/target/
+/dist/
+/thumbs/
+/masks/
+/wallpick.exe
+config.ini
+current.txt
+wallpick.log
+*.pdb
