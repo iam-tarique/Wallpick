@@ -98,14 +98,18 @@ Setup is interactive and asks two questions:
 
 Then it writes `config.ini`, builds the thumbnail cache, and starts the hotkey daemon.
 
+> **Run setup only once.** Your answers are saved in `config.ini`, so you never have to run it again to change wallpapers. Just drop images into your wallpaper folder and press `Ctrl + Alt + W`. To change the folder later, see [Changing your wallpaper folder](#changing-your-wallpaper-folder).
+
 **6. Press `Ctrl + Alt + W`** anywhere to open the picker.
 
-#### Skip the questions (unattended setup)
+#### Optional: answer the questions in one command
 
-Pass the answers as flags. For example, a custom folder with autostart enabled:
+You do **not** need this if you are happy to answer the two prompts above. It is just a shortcut that gives the same answers up front, so setup asks nothing. It is also a one-time command.
+
+Replace `C:\path\to\your\wallpapers` with the folder where **you** keep your wallpapers (the path below is only a placeholder):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "D:\Wallpapers" -AutoStart -NonInteractive
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "C:\path\to\your\wallpapers" -AutoStart -NonInteractive
 ```
 
 | Flag | What it does |
@@ -163,6 +167,32 @@ Notes:
 - Values outside the allowed range are clamped automatically, so a typo cannot break the picker.
 - With the default `duration_ms = 1800`, Contagion runs for 1800 ms and Outline for 2000 ms. If you set any other value, it is used for both.
 - Lines starting with `#` or `;` are comments. Notepad's UTF-8 BOM is handled.
+
+### Changing your wallpaper folder
+
+You do not need to run `setup.ps1` again. Just edit one line in `config.ini`.
+
+**1. Go to your Wallpick folder:**
+
+```powershell
+cd C:\Tools\wallpick
+```
+
+**2. Open the config in Notepad:**
+
+```powershell
+notepad config.ini
+```
+
+**3. Change only the `wallpaper_dir` line** to your folder, save, and close:
+
+```ini
+wallpaper_dir = C:\path\to\your\wallpapers
+```
+
+The new folder is used the next time you press `Ctrl + Alt + W`. No restart needed.
+
+> Running `setup.ps1` again also works, but it rewrites the whole `config.ini` with default values, so any custom card size or duration you set will be reset.
 
 ---
 
@@ -313,7 +343,7 @@ All of these live next to `wallpick.exe`:
 Example:
 
 ```powershell
-.\wallpick.exe --apply "D:\Wallpapers\my-wallpaper.jpg"
+.\wallpick.exe --apply "C:\path\to\your\wallpapers\my-wallpaper.jpg"
 ```
 
 ---
