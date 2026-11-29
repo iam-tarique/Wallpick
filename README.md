@@ -22,6 +22,7 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 - [Install](#install)
 - [Controls](#controls)
 - [Configuration](#configuration-configini)
+- [Change wallpaper Directory for Wallpick](#Changing-your-wallpaper-folder)
 - [Adding new wallpapers](#adding-new-wallpapers)
 - [Outline transition and mask generation](#outline-transition-and-mask-generation)
 - [Managing your wallpapers](#managing-your-wallpapers)
