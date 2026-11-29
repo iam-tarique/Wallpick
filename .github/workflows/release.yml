@@ -1,0 +1,51 @@
+name: Release wallpick
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build wallpick.exe (release)
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Package release ZIP and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { 'v1.0.0' }
+          $stage = "dist/wallpick"
+          New-Item -ItemType Directory -Path "$stage/shaders", "$stage/spread", "$stage/scripts" -Force | Out-Null
+          Copy-Item "target/release/wallpick.exe" "$stage/wallpick.exe"
+          Copy-Item "config.ini.example", "README.md", "LICENSE" "$stage/"
+          Copy-Item "shaders/*.hlsl" "$stage/shaders/"
+          Copy-Item "spread/*.png" "$stage/spread/"
+          Copy-Item "scripts/setup.ps1", "scripts/uninstall.ps1", "scripts/update-masks.ps1", "scripts/update-masks.py" "$stage/scripts/"
+
+          $zipName = "wallpick-$tag-win64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$zipName" -Force
+          $hash = (Get-FileHash "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ASCII
+          Write-Host "Packaged dist/$zipName ($hash)"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/wallpick-*-win64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
