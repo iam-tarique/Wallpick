@@ -117,18 +117,18 @@ Setup asks two questions. Answer them like this:
 | Setup asks | What to type |
 | --- | --- |
 | `Wallpaper folder path [Enter for ...]` | Press `Enter` to use the default folder, **or** paste the full path of your own wallpaper folder |
-| `Start wallpick hotkey daemon automatically on Windows login? (Y/n)` | Press `Enter` (or `Y`) so `Ctrl + Alt + W` keeps working after every restart or login (recommended). Type `N` only if you want to start Wallpick yourself every time, see the explanation below |
+| `Start wallpick hotkey daemon automatically on Windows login? (Y/n)` | Press `Enter` (or `Y`) so `Ctrl + Alt + W` works after every restart (recommended). Type `N` only if you prefer to start Wallpick yourself each time. Not sure what this means? Read the box right below |
 
-When it finishes, you will see `[READY] wallpick is running`. Setup has saved your answers in `config.ini`, built the thumbnail cache, and started the hotkey daemon.
+When it finishes, you will see `[READY] wallpick is running`. Setup has saved your answers in `config.ini`, built the thumbnail cache, and started Wallpick.
 
 > **Run setup only once.** Your answers are saved, so you never have to run it again to add or change wallpapers. Just drop images into your wallpaper folder and press `Ctrl + Alt + W`.
 
-> **What does the autostart question mean?** `Ctrl + Alt + W` only works while Wallpick's small background program (the hotkey daemon) is running. Setup always starts it once at the end. After that:
+> **What is the autostart question about?** Wallpick does nothing while you are not using it. It just sits there, waiting for `Ctrl + Alt + W`, and uses almost no CPU or GPU until you press it. Windows has no way to notice a key press unless some program is running and listening, so Wallpick has to be *running* for the hotkey to work. The question is simply: **should Wallpick start by itself when you log in to Windows?**
 >
-> - **`Y` (recommended):** Wallpick starts by itself every time you log in, so the hotkey always works.
-> - **`N`:** the hotkey works until you restart your PC or sign out. After that it does nothing until you start Wallpick yourself, **every single time** (command below).
+> - **`Y` (recommended):** yes. `Ctrl + Alt + W` works right after every restart, and you never think about it again.
+> - **`N`:** no. Wallpick works right after setup, but when you restart your PC or sign out it is no longer running, so `Ctrl + Alt + W` does nothing until you start it again yourself (command below). You have to do that **every time** after a restart.
 
-If you answered `N`, start the background program after each restart or login with this command (use your own install folder if it is not `C:\Tools\wallpick`):
+If you answered `N`, start Wallpick again after each restart or login with this command (use your own install folder if it is not `C:\Tools\wallpick`):
 
 ```powershell
 Start-Process "C:\Tools\wallpick\wallpick.exe" -ArgumentList "--hotkey"
@@ -159,7 +159,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "C:\p
 
 #### Turn autostart on or off later
 
-You can change your autostart answer at any time without reinstalling. The commands below assume Wallpick is in `C:\Tools\wallpick`, change the path if yours is different.
+You can change your autostart answer at any time without reinstalling. (Autostart only decides whether Wallpick starts by itself when you log in.) The commands below assume Wallpick is in `C:\Tools\wallpick`, change the path if yours is different.
 
 **Turn autostart ON** (you answered `N` before and now want the hotkey after every login):
 
@@ -203,7 +203,7 @@ Remove-Item "$([Environment]::GetFolderPath('Startup'))\wallpick-hotkey.lnk"
 
 This only removes the startup shortcut. The copy that is running right now keeps working until you restart or sign out.
 
-> **Good to know:** double-clicking `wallpick.exe` (with no options) opens the picker once, without the background program. So even without autostart you can make a normal desktop shortcut to `wallpick.exe` and click it whenever you want to change your wallpaper. The `Ctrl + Alt + W` hotkey needs the background program, though.
+> **Good to know:** if you want nothing running at all, double-click `wallpick.exe` (with no options). It opens the picker once and keeps nothing running afterwards. You can make a normal desktop shortcut to it and click that whenever you want to change your wallpaper. Only the `Ctrl + Alt + W` hotkey needs Wallpick to be running.
 
 ### Option B: Build from source
 
