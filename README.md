@@ -47,7 +47,7 @@ Copy-Item .\target\release\wallpick.exe .\wallpick.exe
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-## Outline masks (optional)
+## Outline Transition
 
 All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in `masks\`:
 
