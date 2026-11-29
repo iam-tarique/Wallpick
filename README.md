@@ -1,10 +1,12 @@
+
+
 # Wallpick
 
 Native Windows 11 wallpaper picker and shader transition engine written in Rust + Direct3D 11 + DirectComposition.
 
 Transitions render inside Windows 11's desktop layer (`Progman`), behind open windows, desktop icons, and the taskbar with zero flicker and no NVIDIA overlay triggers. Both effects (**Contagion** and **Outline**) are Windows ports of the transitions from [pocket-dots](https://github.com/diegoMalagrida/pocket-dots).
 
-<!-- preview.mp4: drag and drop your recorded MP4 here in GitHub's README editor -->
+(https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5)
 
 ## Features
 
