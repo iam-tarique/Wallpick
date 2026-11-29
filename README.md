@@ -1,96 +1,144 @@
-
-
 # Wallpick
 
-Native Windows 11 wallpaper picker and shader transition engine written in Rust + Direct3D 11 + DirectComposition.
+![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?logo=windows11&logoColor=white)
+![Language](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
+![Graphics](https://img.shields.io/badge/Direct3D%2011-DirectComposition-512BD4)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-Transitions render inside Windows 11's desktop layer (`Progman`), behind open windows, desktop icons, and the taskbar with zero flicker and no NVIDIA overlay triggers. Both effects (**Contagion** and **Outline**) are Windows ports of the transitions from [pocket-dots](https://github.com/diegoMalagrida/pocket-dots).
+**Native Windows 11 wallpaper carousel picker and GPU shader transition engine**, written in Rust + Direct3D 11 + DirectComposition.
+
+Press `Ctrl + Alt + W`, pick a wallpaper, and watch it transition **inside Windows 11's desktop layer (`Progman`)**: behind open windows, desktop icons, and the taskbar, with zero flicker and no NVIDIA overlay triggers.
+
+Both effects (**Contagion** and **Outline**) are Windows ports of the transitions from [`diegoMalagrida/pocket-dots`](https://github.com/diegoMalagrida/pocket-dots).
 
 https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 
+---
+
+## Table of contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Controls](#controls)
+- [Configuration](#configuration-configini)
+- [Adding new wallpapers](#adding-new-wallpapers)
+- [Outline transition and mask generation](#outline-transition-and-mask-generation)
+- [What each command downloads](#what-each-command-downloads)
+- [Files Wallpick creates](#files-wallpick-creates)
+- [Command-line options](#command-line-options)
+- [Build from source](#build-from-source)
+- [Troubleshooting](#troubleshooting)
+- [Uninstall](#uninstall)
+- [What is in the release zip](#what-is-in-the-release-zip)
+- [Credits and license](#credits-and-license)
+
+---
+
 ## Features
 
-- `Ctrl + Alt + W` toggles a transparent carousel on the active monitor (0% idle GPU/CPU, pre-cached thumbnails)
-- Type anywhere in the picker to filter wallpapers by filename (`Backspace` to edit, `Esc` to clear then close)
-- **Contagion** (default): 4 px pixel-colony dissolve with palette-derived ember glow
-- **Outline** (optional cutout masks): traces the foreground subject, fills it in, then dissolves the background
-- Syncs both desktop wallpaper and Windows Lock Screen (JPG, PNG, WebP, BMP, GIF; handles mismatched extensions)
-- ~1.4 MB single binary with zero registry edits
+- **Instant transparent carousel** (`Ctrl + Alt + W`): pre-cached DirectComposition overlay with rounded cards, drop shadows, a bold white focus rim, and **0% idle GPU/CPU usage**.
+- **Live filename search**: just start typing to filter wallpapers in real time. The leftmost match is focused automatically. `Backspace` edits, the first `Esc` clears the search, the second `Esc` closes the picker.
+- **Two GPU shader transitions** (`shaders/wallfx.hlsl`):
+  - **Contagion** (default, `1800 ms`): organic 4 px pixel colonies with palette-derived glowing ember fronts.
+  - **Outline** (`2000 ms`, automatic when a subject mask exists): a quiet two-pen contour trace around the foreground subject, subject fill-in, then an outward background dissolve.
+- **Desktop + Lock Screen sync**: updates the desktop immediately and syncs the Windows Lock Screen asynchronously. Supports JPG, PNG, WebP, BMP and GIF, and handles files whose extension does not match their real format.
+- **Tiny footprint**: about **1.4 MB** for `wallpick.exe` itself, no registry edits.
+- **Hot-reloaded config**: edit `config.ini` and the changes apply on the next `Ctrl + Alt + W`, no restart needed.
+- **Reliable autostart**: the hotkey daemon runs as a single instance and retries hotkey registration at login until the Windows shell is ready.
+- **Optional AI mask generator**: `scripts/update-masks.ps1` runs `rembg` (`birefnet-general-lite`) through a temporary `uv` environment to create subject cutouts for the Outline effect. No global Python install, no PATH changes.
+
+---
+
+## Requirements
+
+| What | Needed for |
+| --- | --- |
+| Windows 11 (x64) | Running Wallpick |
+| A folder of wallpapers (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.gif`) | The carousel |
+| Internet access and ~1.1 GB of free disk space during the run | **Only** `update-masks.ps1` when there are new wallpapers to mask (optional, Outline effect) |
+| [Git](https://git-scm.com/download/win) and [Rust](https://rustup.rs/) (`x86_64-pc-windows-gnu` or MSVC) | **Only** when building from source |
+
+---
 
 ## Install
 
-### Download release (`.exe`)
+### Option A: Download the release (recommended)
 
-1. Download `wallpick-v1.0.0-win64.zip` from [Releases](https://github.com/iam-tarique/Wallpick/releases/latest).
-2. Extract it to a permanent folder (e.g. `C:\Tools\wallpick`). Keep `wallpick.exe`, `shaders\`, and `spread\` in the same folder.
-3. Run setup:
-```powershell
-cd C:\Tools\wallpick
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-```
-4. Press `Ctrl + Alt + W`.
+**1. Download `wallpick-v1.0.0-win64.zip`** from the [latest release](https://github.com/iam-tarique/Wallpick/releases/latest).
 
-*(Optional)* Verify `SHA256SUMS.txt`:
+**2. (Optional) Verify the download.** Compare the printed hash with the one in `SHA256SUMS.txt` from the same release:
+
 ```powershell
 Get-FileHash .\wallpick-v1.0.0-win64.zip -Algorithm SHA256
 ```
 
-### Build from source
+**3. Extract the zip to a permanent folder**, for example `C:\Tools\wallpick`.
 
-Requires Windows 11 (x64), [Git](https://git-scm.com/download/win), and [Rust](https://rustup.rs/) (`x86_64-pc-windows-gnu` or MSVC):
+> Keep `wallpick.exe`, `shaders\` and `spread\` together in the same folder. Wallpick looks for them next to the exe. The zip is about 5.5 MB because it includes those folders; the exe alone is about 1.4 MB.
+
+**4. Open PowerShell in that folder:**
 
 ```powershell
-git clone https://github.com/iam-tarique/Wallpick.git
-cd Wallpick
-cargo build --release
-Copy-Item .\target\release\wallpick.exe .\wallpick.exe
+cd C:\Tools\wallpick
+```
+
+**5. Run setup:**
+
+```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-## Outline Transition
+Setup is interactive and asks two questions:
 
-All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in `masks\`:
+| Prompt | Default |
+| --- | --- |
+| `Wallpaper folder path` | `%USERPROFILE%\Pictures\Wallpapers` (created if it does not exist) |
+| `Start wallpick hotkey daemon automatically on Windows login? (Y/n)` | `Y` |
+
+Then it writes `config.ini`, builds the thumbnail cache, and starts the hotkey daemon.
+
+**6. Press `Ctrl + Alt + W`** anywhere to open the picker.
+
+#### Skip the questions (unattended setup)
+
+Pass the answers as flags. For example, a custom folder with autostart enabled:
 
 ```powershell
-cd C:\Tools\wallpick
-powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "D:\Wallpapers" -AutoStart -NonInteractive
 ```
 
-## Adding new wallpapers
+| Flag | What it does |
+| --- | --- |
+| `-WallpaperDir <path>` | Wallpaper folder to use (skips the folder question) |
+| `-AutoStart` | Create the Windows startup shortcut |
+| `-NonInteractive` | Ask nothing. Uses the default folder unless `-WallpaperDir` is given, and only enables autostart if `-AutoStart` is given |
 
-1. Drop new `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, or `.gif` files into your `wallpaper_dir` folder (`config.ini`).
-2. Press `Ctrl + Alt + W` — new wallpapers show up immediately (no restart needed).
-3. New wallpapers use **Contagion** automatically. To generate **Outline** cutouts for the new ones, run:
-```powershell
-cd C:\Tools\wallpick
-powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
-```
+### Option B: Build from source
 
-### Requirements & storage
-- **Internet & temporary space:** Requires internet access and temporary disk space (`%TEMP%\wallpick-maskgen`) only while running — `uv` (if not already installed), Python 3.12, `rembg` (`birefnet-general-lite`), and ONNX dependencies are fetched on demand and **deleted automatically on exit**. No permanent Python runtime or global packages are installed.
-- **Permanent space kept:** Only the small `<name>-campo.png` and `<name>-linea.png` mask files in `masks\` (for subject wallpapers) and `masks\skipped.txt` (for non-subject wallpapers that stay on Contagion).
-- **Incremental runs:** Already-masked and already-skipped wallpapers are cached and skipped automatically; pass `-Force` to regenerate everything or `-Limit N` to cap how many new images run in one batch.
+See [Build from source](#build-from-source).
 
-| Component | What Gets Fetched / Run | Temporary Footprint | Permanent Footprint |
-| :--- | :--- | :--- | :--- |
-| `uv` & Python 3.12 | Standalone `uv` + Python 3.12 in `%TEMP%\wallpick-maskgen` | ~115–155 MB | 0 MB (deleted on exit) |
-| Python packages | `rembg`, `onnxruntime`, `opencv-python-headless`, `pillow`, `numpy` | ~500–750 MB | 0 MB (deleted on exit) |
-| BiRefNet model | `birefnet-general-lite` weights for subject cutouts | ~170–220 MB | 0 MB (temp cache cleared on exit) |
-| Output masks | `<name>-campo.png` & `<name>-linea.png` in `masks\` + `skipped.txt` | ~1.7–2.9 MB | Only generated masks & `skipped.txt` |
+---
+
+## Controls
 
 | Input | Action |
 | --- | --- |
-| `Ctrl + Alt + W` | Toggle picker |
-| `Left` / `Right` / `Up` / `Down` / Scroll | Browse |
-| `Home` / `End` | First / last wallpaper |
-| Type letters / `Backspace` | Filter by filename |
-| `Enter` / Click focused card | Apply wallpaper |
-| `Esc` | Clear search, then close |
-| Right-click / Click outside | Close |
+| `Ctrl + Alt + W` | Toggle the picker open / closed |
+| `Left` / `Up` | Previous wallpaper |
+| `Right` / `Down` | Next wallpaper |
+| Mouse wheel | Browse wallpapers |
+| `Home` / `End` | Jump to the first / last wallpaper |
+| Type letters / `Backspace` | Live filter by filename |
+| `Enter` or click the focused card | Apply wallpaper + sync Lock Screen |
+| `Esc` | Clear search (1st press), close picker (2nd press) |
+| Right-click or click outside | Dismiss the picker |
 
-## Config (`config.ini`)
+---
 
-Reloads on the next `Ctrl + Alt + W` press without restarting the daemon:
+## Configuration (`config.ini`)
+
+`setup.ps1` writes `config.ini` next to `wallpick.exe`. A template ships as `config.ini.example`. Changes are picked up on the next `Ctrl + Alt + W` press, without restarting the daemon.
 
 ```ini
 wallpaper_dir = %USERPROFILE%\Pictures\Wallpapers
@@ -101,14 +149,263 @@ duration_ms = 1800
 outline_color = auto
 ```
 
+| Key | Meaning | Default | Allowed range |
+| --- | --- | --- | --- |
+| `wallpaper_dir` | Folder Wallpick scans for wallpapers. `%USERPROFILE%`, `%HOMEPATH%`, `%LOCALAPPDATA%` and `%APPDATA%` are expanded | `%USERPROFILE%\Pictures\Wallpapers` | Must be an existing folder, otherwise the default is used |
+| `card_width` | Width of each carousel card, in pixels | `440` | `160` - `960` |
+| `card_height` | Height of each carousel card, in pixels | `248` | `90` - `540` |
+| `card_gap` | Gap between cards, in pixels | `26` | `4` - `120` |
+| `duration_ms` | Transition length in milliseconds | `1800` | `300` - `6000` |
+| `outline_color` | Colour of the Outline effect, as hex (`RRGGBB` or `#RRGGBB`), or `auto` to derive it from the wallpaper | `auto` | 6-digit hex or `auto` |
+
+Notes:
+
+- Values outside the allowed range are clamped automatically, so a typo cannot break the picker.
+- With the default `duration_ms = 1800`, Contagion runs for 1800 ms and Outline for 2000 ms. If you set any other value, it is used for both.
+- Lines starting with `#` or `;` are comments. Notepad's UTF-8 BOM is handled.
+
+---
+
+## Adding new wallpapers
+
+**1.** Drop new `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp` or `.gif` files into your `wallpaper_dir` folder.
+
+**2.** Press `Ctrl + Alt + W`. New wallpapers show up immediately, no restart needed.
+
+**3.** New wallpapers use **Contagion** automatically. To also generate **Outline** cutouts for them, run the mask generator (see below).
+
+---
+
+## Outline transition and mask generation
+
+Every wallpaper uses **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in the `masks\` folder.
+
+The mask generator looks for a clear foreground subject (a character, an object). Wallpapers without one (scenery, abstract art) are recorded in `masks\skipped.txt` and stay on Contagion, so they are not re-checked on later runs.
+
+**1. Go to your Wallpick folder:**
+
+```powershell
+cd C:\Tools\wallpick
+```
+
+**2. Run the generator:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
+```
+
+It is incremental and smart about downloads:
+
+- It first counts how many wallpapers are new. **If there are none, it downloads nothing** and just refreshes the thumbnail cache.
+- If `uv` is already installed on your PATH, it uses that and does not download `uv` again.
+- Only the top level of `wallpaper_dir` is scanned (subfolders are ignored).
+
+Flags:
+
+| Flag | What it does |
+| --- | --- |
+| *(none)* | Only process wallpapers that have no mask and are not in `skipped.txt` |
+| `-Limit N` | Process at most `N` new wallpapers in one run |
+| `-Force` | Regenerate every mask and re-check skipped wallpapers |
+
+Example, process only 10 new wallpapers:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1 -Limit 10
+```
+
+---
+
+## What each command downloads
+
+Nothing is hidden here. These are all the commands Wallpick asks you to run, and exactly what each one touches.
+
+### 1. `Get-FileHash` (verify the zip)
+
+| Downloads | Writes | Internet |
+| --- | --- | --- |
+| Nothing | Nothing (prints a hash) | No |
+
+### 2. `scripts\setup.ps1`
+
+| Downloads | Writes | Internet |
+| --- | --- | --- |
+| **Nothing.** Everything it needs is already in the zip | `config.ini`, `masks\` and `thumbs\` folders next to the exe; optionally the startup shortcut `wallpick-hotkey.lnk` in `shell:startup`; then it stops any running `wallpick.exe`, builds the thumbnail cache and starts the hotkey daemon | No |
+
+### 3. `scripts\update-masks.ps1` (optional, for the Outline effect)
+
+This is the **only** command that downloads anything, and only when there are new wallpapers to mask.
+
+| Component | Where it comes from | Where it lands | Size | Removed automatically? |
+| --- | --- | --- | --- | --- |
+| Portable `uv` (only if `uv` is not already on your PATH) | `github.com/astral-sh/uv` latest release | `%TEMP%\wallpick-maskgen\uvbin` | small | **Yes**, deleted on exit |
+| Python packages: `rembg`, `onnxruntime`, `opencv-python-headless`, `pillow`, `numpy` | Python package index, through `uv` | `%TEMP%\wallpick-maskgen\cache` | ~500-750 MB | **Yes**, deleted on exit |
+| Python 3.12 (only if `uv` does not find one on your system) | Downloaded by `uv` | `uv`'s own Python folder, by default `%APPDATA%\uv\python` | ~115-155 MB (together with `uv`) | **No**, it stays and is reused next time |
+| `birefnet-general-lite` model weights | Downloaded by `rembg` on first use | `rembg`'s model folder, by default `%USERPROFILE%\.rembg\models` (`%USERPROFILE%\.u2net` on older `rembg` versions) | ~170-220 MB | **No**, it stays and is reused next time |
+| Output masks `<name>-campo.png` and `<name>-linea.png`, plus `skipped.txt` | Generated locally | `masks\` next to the exe | ~1.7-2.9 MB | No, these are what you want to keep |
+
+**Summary:** roughly 0.8-1.1 GB is downloaded on the first run. About 0.5-0.75 GB of that is temporary and removed when the script exits. The Python runtime and the model (about 0.3 GB) are kept so later runs are fast. Nothing is added to PATH and no global pip packages are installed.
+
+<details>
+<summary><b>Free the leftover ~0.3 GB (optional)</b></summary>
+
+Delete the cached model (it is downloaded again next time you generate masks):
+
+```powershell
+Remove-Item "$env:USERPROFILE\.rembg" -Recurse -Force
+```
+
+If you used the older `rembg` location instead:
+
+```powershell
+Remove-Item "$env:USERPROFILE\.u2net" -Recurse -Force
+```
+
+Delete the Python runtime that `uv` downloaded. **Only do this if you do not use `uv` for anything else**, because this folder holds every Python that `uv` manages:
+
+```powershell
+Remove-Item "$env:APPDATA\uv\python" -Recurse -Force
+```
+
+</details>
+
+### 4. `scripts\uninstall.ps1`
+
+| Downloads | Writes | Internet |
+| --- | --- | --- |
+| Nothing | Stops `wallpick.exe` and deletes the startup shortcut `wallpick-hotkey.lnk` if it exists | No |
+
+### 5. `cargo build --release` (source builds only)
+
+| Downloads | Writes | Internet |
+| --- | --- | --- |
+| Rust crates listed in `Cargo.toml` / `Cargo.lock` (`image`, `windows`) | `target\` folder inside the repo | Yes |
+
+> Every script is plain PowerShell in the [`scripts/`](scripts) folder. Read them before running if you like.
+
+---
+
+## Files Wallpick creates
+
+All of these live next to `wallpick.exe`:
+
+| Path | What it is |
+| --- | --- |
+| `config.ini` | Your settings (written by `setup.ps1`) |
+| `thumbs\` | Cached card thumbnails (JPG). Rebuilt automatically, safe to delete |
+| `masks\` | Outline subject masks plus `skipped.txt` |
+| `wallpick.log` | Info and error log. Cleared automatically once it passes 256 KB |
+
+---
+
+## Command-line options
+
+`wallpick.exe` runs without a console window, so these options are mostly used by the scripts. You can also call them yourself.
+
+| Command | What it does |
+| --- | --- |
+| `wallpick.exe` | Open the picker once, standalone (no daemon) |
+| `wallpick.exe --hotkey` | Run the background hotkey daemon (`Ctrl + Alt + W`). Only one instance runs at a time |
+| `wallpick.exe --warm-thumbs` | Build or refresh the thumbnail cache, and remove thumbnails of deleted wallpapers |
+| `wallpick.exe --apply <path>` | Apply one wallpaper with the transition effect |
+| `wallpick.exe --lockscreen <path>` | Sync an image to the Windows Lock Screen |
+
+Example:
+
+```powershell
+.\wallpick.exe --apply "D:\Wallpapers\my-wallpaper.jpg"
+```
+
+---
+
+## Build from source
+
+Requires Windows 11 (x64), [Git](https://git-scm.com/download/win) and [Rust](https://rustup.rs/) (`x86_64-pc-windows-gnu` or MSVC toolchain).
+
+**1. Clone the repo:**
+
+```powershell
+git clone https://github.com/iam-tarique/Wallpick.git
+```
+
+**2. Enter the folder:**
+
+```powershell
+cd Wallpick
+```
+
+**3. Build:**
+
+```powershell
+cargo build --release
+```
+
+**4. Copy the exe next to `shaders\` and `spread\`:**
+
+```powershell
+Copy-Item .\target\release\wallpick.exe .\wallpick.exe
+```
+
+**5. Run setup:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+```
+
+**6. Press `Ctrl + Alt + W`.**
+
+Release builds are produced by GitHub Actions on every `v*` tag (`cargo build --release --locked`), which also packages the zip and `SHA256SUMS.txt`.
+
+---
+
+## Troubleshooting
+
+| Problem | What to check |
+| --- | --- |
+| Setup says `wallpick.exe not found` | Extract the **full** release zip first, then run `setup.ps1` from inside that folder |
+| `Ctrl + Alt + W` does nothing | Make sure `wallpick.exe` is running (Task Manager, or `Get-Process wallpick`). Run `setup.ps1` again to restart it. Another app may already own `Ctrl + Alt + W` |
+| Log shows `missing spread maps` | The `spread\` folder is not next to `wallpick.exe`. Extract the full zip |
+| Picker is empty | Check `wallpaper_dir` in `config.ini` points to an existing folder that contains images |
+| Outline never plays | Run `update-masks.ps1`. Wallpapers with no clear subject are intentionally kept on Contagion |
+| Lock Screen did not change | Look for `lock screen sync failed` in `wallpick.log` |
+| Anything else | Open `wallpick.log` next to the exe, it records errors |
+
+---
+
 ## Uninstall
+
+**1. Go to your Wallpick folder:**
+
+```powershell
+cd C:\Tools\wallpick
+```
+
+**2. Run the uninstall script:**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
 ```
 
-Stops `wallpick.exe` and removes `shell:startup\wallpick-hotkey.lnk`. Delete the folder afterward.
+It stops `wallpick.exe` and removes the startup shortcut. Then delete the Wallpick folder. If you generated masks, see [Free the leftover ~0.3 GB](#3-scriptsupdate-masksps1-optional-for-the-outline-effect) to remove the cached model and Python runtime.
 
-## Credits & License
+---
 
-Transition shaders ported from [diegoMalagrida/pocket-dots](https://github.com/diegoMalagrida/pocket-dots). MIT License.
+## What is in the release zip
+
+| Path | What it is |
+| --- | --- |
+| `wallpick.exe` | The app (~1.4 MB) |
+| `shaders\` | HLSL shaders: `wallfx.hlsl` (Contagion and Outline) and `carousel.hlsl` (picker) |
+| `spread\` | 12 pre-baked spread map pairs (`spread-N.png` and `spread-N-liso.png`) used by the transition when a wallpaper has no subject mask |
+| `scripts\` | `setup.ps1`, `uninstall.ps1`, `update-masks.ps1`, `update-masks.py` |
+| `config.ini.example` | Config template |
+| `README.md`, `LICENSE` | Docs and MIT license |
+
+---
+
+## Credits and license
+
+- Transition shaders ported from [`diegoMalagrida/pocket-dots`](https://github.com/diegoMalagrida/pocket-dots).
+- Subject cutouts use [`rembg`](https://github.com/danielgatis/rembg) with the `birefnet-general-lite` model, run through [`uv`](https://github.com/astral-sh/uv).
+
+Released under the **MIT License**. See [LICENSE](LICENSE).
