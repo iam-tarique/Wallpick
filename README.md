@@ -47,20 +47,20 @@ Copy-Item .\target\release\wallpick.exe .\wallpick.exe
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-## Adding new wallpapers
+## Outline masks (optional)
 
-1. Drop new `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, or `.gif` files into your `wallpaper_dir` folder (`config.ini`).
-2. Press `Ctrl + Alt + W` — new wallpapers show up immediately (no restart needed).
-3. New wallpapers use **Contagion** automatically. To generate **Outline** cutouts for the new ones, run:
+All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in `masks\`:
+
 ```powershell
 cd C:\Tools\wallpick
 powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 ```
 
-## Outline masks (optional)
+## Adding new wallpapers
 
-All wallpapers use **Contagion** out of the box. **Outline** only triggers on wallpapers that have a cutout mask in `masks\`:
-
+1. Drop new `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, or `.gif` files into your `wallpaper_dir` folder (`config.ini`).
+2. Press `Ctrl + Alt + W` — new wallpapers show up immediately (no restart needed).
+3. New wallpapers use **Contagion** automatically. To generate **Outline** cutouts for the new ones, run:
 ```powershell
 cd C:\Tools\wallpick
 powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
