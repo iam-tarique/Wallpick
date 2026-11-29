@@ -24,6 +24,7 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 - [Configuration](#configuration-configini)
 - [Adding new wallpapers](#adding-new-wallpapers)
 - [Outline transition and mask generation](#outline-transition-and-mask-generation)
+- [Managing your wallpapers](#managing-your-wallpapers)
 - [What each command downloads](#what-each-command-downloads)
 - [Files Wallpick creates](#files-wallpick-creates)
 - [Command-line options](#command-line-options)
@@ -56,6 +57,7 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 | --- | --- |
 | Windows 11 (x64) | Running Wallpick |
 | A folder of wallpapers (`.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.gif`) | The carousel |
+| Lock screen set to **Picture** (not Windows Spotlight): **Settings -> Personalization -> Lock screen -> Personalize your lock screen** | Lock Screen sync only. Wallpaper changes work without it |
 | Internet access and ~1.1 GB of free disk space during the run | **Only** `update-masks.ps1` when there are new wallpapers to mask (optional, Outline effect) |
 | [Git](https://git-scm.com/download/win) and [Rust](https://rustup.rs/) (`x86_64-pc-windows-gnu` or MSVC) | **Only** when building from source |
 
@@ -83,28 +85,56 @@ Get-FileHash .\wallpick-v1.0.0-win64.zip -Algorithm SHA256
 cd C:\Tools\wallpick
 ```
 
-**5. Run setup:**
+**5. Decide where your wallpapers will live.**
+
+Wallpick shows wallpapers from **one folder**. If you do not choose a different one, it uses this default folder:
+
+```text
+C:\Users\<your-name>\Pictures\Wallpapers
+```
+
+(This is `%USERPROFILE%\Pictures\Wallpapers`. If the folder does not exist, setup creates it for you.)
+
+Pick the case that matches you:
+
+| Your situation | What to do |
+| --- | --- |
+| **I will keep my wallpapers in the default folder above** | Nothing special. Press `Enter` when setup asks for the folder |
+| **My wallpapers are in a different folder** (another drive, Downloads, etc.) | Paste the full path of that folder when setup asks for it |
+
+> **Tip: how to get the full path of your folder.** Open the folder in File Explorer, click the address bar at the top, and press `Ctrl + C`. You can also right-click the folder and choose **Copy as path**. Quotes around the path are fine, setup removes them.
+
+Not sure yet? Press `Enter` and use the default. You can change the folder later in one line, see [Changing your wallpaper folder](#changing-your-wallpaper-folder).
+
+**6. Run setup:**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-Setup is interactive and asks two questions:
+Setup asks two questions. Answer them like this:
 
-| Prompt | Default |
+| Setup asks | What to type |
 | --- | --- |
-| `Wallpaper folder path` | `%USERPROFILE%\Pictures\Wallpapers` (created if it does not exist) |
-| `Start wallpick hotkey daemon automatically on Windows login? (Y/n)` | `Y` |
+| `Wallpaper folder path [Enter for ...]` | Press `Enter` to use the default folder, **or** paste the full path of your own wallpaper folder |
+| `Start wallpick hotkey daemon automatically on Windows login? (Y/n)` | Press `Enter` (or `Y`) so Wallpick starts by itself every time you log in (recommended). Type `N` if you would rather start it yourself |
 
-Then it writes `config.ini`, builds the thumbnail cache, and starts the hotkey daemon.
+When it finishes, you will see `[READY] wallpick is running`. Setup has saved your answers in `config.ini`, built the thumbnail cache, and started the hotkey daemon.
 
-> **Run setup only once.** Your answers are saved in `config.ini`, so you never have to run it again to change wallpapers. Just drop images into your wallpaper folder and press `Ctrl + Alt + W`. To change the folder later, see [Changing your wallpaper folder](#changing-your-wallpaper-folder).
+> **Run setup only once.** Your answers are saved, so you never have to run it again to add or change wallpapers. Just drop images into your wallpaper folder and press `Ctrl + Alt + W`.
 
-**6. Press `Ctrl + Alt + W`** anywhere to open the picker.
+If you answered `N` to autostart, start Wallpick manually whenever you want to use it (for example after a restart):
 
-#### Optional: answer the questions in one command
+```powershell
+Start-Process .\wallpick.exe -ArgumentList "--hotkey"
+```
 
-You do **not** need this if you are happy to answer the two prompts above. It is just a shortcut that gives the same answers up front, so setup asks nothing. It is also a one-time command.
+**7. Press `Ctrl + Alt + W`** anywhere to open the picker. If the picker is empty, your wallpaper folder has no images yet. Add some and press `Ctrl + Alt + W` again.
+
+<details>
+<summary><b>Optional: skip the questions with one command</b></summary>
+
+You do **not** need this. It is only a shortcut for people who want setup to ask nothing, and it is also a one-time command.
 
 Replace `C:\path\to\your\wallpapers` with the folder where **you** keep your wallpapers (the path below is only a placeholder):
 
@@ -117,6 +147,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "C:\p
 | `-WallpaperDir <path>` | Wallpaper folder to use (skips the folder question) |
 | `-AutoStart` | Create the Windows startup shortcut |
 | `-NonInteractive` | Ask nothing. Uses the default folder unless `-WallpaperDir` is given, and only enables autostart if `-AutoStart` is given |
+
+</details>
 
 ### Option B: Build from source
 
@@ -242,6 +274,76 @@ Example, process only 10 new wallpapers:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1 -Limit 10
+```
+
+---
+
+## Managing your wallpapers
+
+Wallpick picks the transition by looking in `masks\`: if `<name>-campo.png` and `<name>-linea.png` exist for a wallpaper, it plays **Outline**, otherwise **Contagion**. Masks are named after the wallpaper's file name **without** the extension (`sunset.jpg` -> `sunset-campo.png` and `sunset-linea.png`).
+
+All paths below are relative to your Wallpick folder, so start with:
+
+```powershell
+cd C:\Tools\wallpick
+```
+
+### Switch a wallpaper from Outline back to Contagion
+
+**1. Delete its two mask files** (replace `sunset` with your wallpaper's name):
+
+```powershell
+Remove-Item ".\masks\sunset-campo.png", ".\masks\sunset-linea.png"
+```
+
+**2. Add the full file name to `masks\skipped.txt`**, one name per line, including the extension (for example `sunset.jpg`). Open it with:
+
+```powershell
+notepad .\masks\skipped.txt
+```
+
+Step 2 matters: without it, the next `update-masks.ps1` run would create the masks again.
+
+### Rename a wallpaper
+
+**1. Rename the image** in your wallpaper folder as usual.
+
+**2. Rename its two masks** to match the new name (for example `old-campo.png` becomes `new-campo.png`, and `old-linea.png` becomes `new-linea.png`). If the old name is listed in `masks\skipped.txt`, change that line too.
+
+Or skip step 2 and run `update-masks.ps1`: a renamed image counts as a new wallpaper and gets fresh masks. In that case delete the leftover masks of the old name.
+
+### Delete a wallpaper
+
+**1. Delete the image** from your wallpaper folder.
+
+**2. Delete its masks** from `masks\` (and its line from `masks\skipped.txt` if it is listed there). They are small, but they are no longer used.
+
+Its cached thumbnail is removed automatically the next time thumbnails are refreshed (see below).
+
+### Pre-build thumbnails (optional)
+
+Wallpick makes a small `480x270` preview for every wallpaper the first time the picker needs it. With many large (for example 4K) wallpapers, the first scroll can feel slower. Build them all in advance with:
+
+```powershell
+Start-Process .\wallpick.exe -ArgumentList "--warm-thumbs" -Wait
+```
+
+This also deletes cached thumbnails of wallpapers that no longer exist. `setup.ps1` and `update-masks.ps1` already run it for you.
+
+### Rebuild the thumbnail cache from scratch
+
+Only needed if previews look wrong or outdated.
+
+**1. Delete the cached previews.** This keeps the two special files Wallpick uses for the currently applied wallpaper and the Lock Screen, so do not use a plain `Remove-Item thumbs\*.jpg`:
+
+```powershell
+Get-ChildItem ".\thumbs\*.jpg" -Exclude "applied_wallpaper_*", "lockscreen_target.*" | Remove-Item -Force
+```
+
+**2. Build them again:**
+
+```powershell
+Start-Process .\wallpick.exe -ArgumentList "--warm-thumbs" -Wait
 ```
 
 ---
@@ -397,7 +499,7 @@ Release builds are produced by GitHub Actions on every `v*` tag (`cargo build --
 | Log shows `missing spread maps` | The `spread\` folder is not next to `wallpick.exe`. Extract the full zip |
 | Picker is empty | Check `wallpaper_dir` in `config.ini` points to an existing folder that contains images |
 | Outline never plays | Run `update-masks.ps1`. Wallpapers with no clear subject are intentionally kept on Contagion |
-| Lock Screen did not change | Look for `lock screen sync failed` in `wallpick.log` |
+| Lock Screen did not change | Make sure **Settings -> Personalization -> Lock screen -> Personalize your lock screen** is set to **Picture**, not Windows Spotlight. Then look for `lock screen sync failed` in `wallpick.log` |
 | Anything else | Open `wallpick.log` next to the exe, it records errors |
 
 ---
