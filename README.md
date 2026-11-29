@@ -67,18 +67,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 ```
 
 ### Requirements & storage
-- **Internet & temporary space:** Requires internet access and temporary disk space (%TEMP%\wallpick-maskgen) only while running — uv (if not already installed), Python 3.12, embg (irefnet-general-lite), and ONNX dependencies are fetched on demand and **deleted automatically on exit**. No permanent Python runtime or global packages are installed.
-- **Permanent space kept:** Only the small <name>-campo.png and <name>-linea.png mask files in masks\ (for subject wallpapers) and masks\skipped.txt (for non-subject wallpapers that stay on Contagion).
-- **Incremental runs:** Already-masked and already-skipped wallpapers are cached and skipped automatically; pass -Force to regenerate everything or -Limit N to cap how many new images run in one batch.
+- **Internet & temporary space:** Requires internet access and temporary disk space (`%TEMP%\wallpick-maskgen`) only while running — `uv` (if not already installed), Python 3.12, `rembg` (`birefnet-general-lite`), and ONNX dependencies are fetched on demand and **deleted automatically on exit**. No permanent Python runtime or global packages are installed.
+- **Permanent space kept:** Only the small `<name>-campo.png` and `<name>-linea.png` mask files in `masks\` (for subject wallpapers) and `masks\skipped.txt` (for non-subject wallpapers that stay on Contagion).
+- **Incremental runs:** Already-masked and already-skipped wallpapers are cached and skipped automatically; pass `-Force` to regenerate everything or `-Limit N` to cap how many new images run in one batch.
 
 | Component | What Gets Fetched / Run | Temporary Footprint | Permanent Footprint |
 | :--- | :--- | :--- | :--- |
-| uv & Python 3.12 | Standalone uv + Python 3.12 in %TEMP%\wallpick-maskgen | ~115–155 MB | 0 MB (deleted on exit) |
-| Python packages | embg, onnxruntime, opencv-python-headless, pillow, 
-umpy | ~500–750 MB | 0 MB (deleted on exit) |
-| BiRefNet model | irefnet-general-lite weights for subject cutouts | ~170–220 MB | 0 MB (temp cache cleared on exit) |
-| Output masks | <name>-campo.png & <name>-linea.png in masks\ + skipped.txt | — | Only generated masks & skipped.txt |
-## Controls
+| `uv` & Python 3.12 | Standalone `uv` + Python 3.12 in `%TEMP%\wallpick-maskgen` | ~115–155 MB | 0 MB (deleted on exit) |
+| Python packages | `rembg`, `onnxruntime`, `opencv-python-headless`, `pillow`, `numpy` | ~500–750 MB | 0 MB (deleted on exit) |
+| BiRefNet model | `birefnet-general-lite` weights for subject cutouts | ~170–220 MB | 0 MB (temp cache cleared on exit) |
+| Output masks | `<name>-campo.png` & `<name>-linea.png` in `masks\` + `skipped.txt` | ~1.7–2.9 MB | Only generated masks & `skipped.txt` |
 
 | Input | Action |
 | --- | --- |
