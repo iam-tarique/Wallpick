@@ -1,6 +1,7 @@
 param(
     [string]$WallpaperDir = '',
     [switch]$AutoStart,
+    [switch]$GenerateMasks,
     [switch]$NonInteractive
 )
 
@@ -70,3 +71,34 @@ Write-Host "[OK] Thumbnail warm finished (ExitCode=$($warm.ExitCode))" -Foregrou
 
 $daemon = Start-Process -FilePath $Exe -ArgumentList '--hotkey' -WorkingDirectory $BaseDir -PassThru
 Write-Host "`n[READY] wallpick is running (PID=$($daemon.Id)). Press Ctrl + Alt + W to open the picker!" -ForegroundColor Green
+
+# Recommend Windows "Fill" fit mode if currently using another mode
+try {
+    $desk = Get-ItemProperty -Path 'HKCU:\Control Panel\Desktop' -ErrorAction Stop
+    if ($desk.WallpaperStyle -ne '10' -or $desk.TileWallpaper -ne '0') {
+        Write-Host "`n[TIP] Set Windows Background fit to `"Fill`" for optimal shader framing and transition performance:" -ForegroundColor Yellow
+        Write-Host "      Settings -> Personalization -> Background -> Choose a fit for your desktop image -> Fill" -ForegroundColor DarkYellow
+    }
+} catch {}
+
+# Optional Outline transition cutout generation (runs after daemon is live so skipping/cancelling is safe)
+$doMasks = $GenerateMasks.IsPresent
+if (-not $NonInteractive -and -not $GenerateMasks.IsPresent) {
+    Write-Host ""
+    $maskAns = Read-Host "Generate AI subject cutouts for the Outline transition now? (~1 GB temp download, ~0.3 GB kept) (y/N)"
+    $doMasks = ($maskAns -match '^[Yy]')
+}
+$maskScript = Join-Path $ScriptDir 'update-masks.ps1'
+if ($doMasks) {
+    if (Test-Path $maskScript) {
+        Write-Host "Running Outline cutout generator..." -ForegroundColor Cyan
+        & $maskScript
+    } else {
+        Write-Host "[WARN] update-masks.ps1 not found in $ScriptDir" -ForegroundColor Yellow
+    }
+} else {
+    Write-Host "`n[INFO] Outline cutouts skipped (wallpapers will use Contagion)." -ForegroundColor Cyan
+    Write-Host "       To enable Outline later, run:" -ForegroundColor Gray
+    Write-Host "         powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1" -ForegroundColor White
+    Write-Host "       See README.md (Outline Masks) for flags like -Limit and disk usage details." -ForegroundColor Gray
+}

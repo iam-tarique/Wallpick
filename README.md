@@ -48,6 +48,7 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 - **OS:** Windows 10 / 11 (x64)
 - **Wallpapers:** A folder containing `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, or `.gif` files
 - **Lock Screen sync (optional):** Set **Settings -> Personalization -> Lock screen -> Personalize your lock screen** to **Picture** (not Windows Spotlight)
+- **Recommended fit mode:** Set **Settings -> Personalization -> Background -> Choose a fit** to **Fill** for optimal shader framing and transition consistency (single- and multi-monitor resolutions work automatically out of the box)
 
 ### Quickstart
 
@@ -60,7 +61,7 @@ cd C:\Tools\wallpick
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-Setup prompts for your wallpaper folder (defaults to `%USERPROFILE%\Pictures\Wallpapers`) and whether to add a startup shortcut (`wallpick-hotkey.lnk` in `shell:startup`), generates `config.ini`, warms the thumbnail cache, and starts the hotkey daemon.
+Setup prompts for your wallpaper folder (defaults to `%USERPROFILE%\Pictures\Wallpapers`), autostart (`wallpick-hotkey.lnk` in `shell:startup`), and whether to generate Outline cutouts now (`y/N`). It writes `config.ini`, warms the thumbnail cache, and starts the hotkey daemon.
 
 4. Press **`Ctrl + Alt + W`** anywhere to open the picker.
 
@@ -71,6 +72,8 @@ Setup prompts for your wallpaper folder (defaults to `%USERPROFILE%\Pictures\Wal
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -WallpaperDir "C:\path\to\wallpapers" -AutoStart -NonInteractive
 ```
+
+Add `-GenerateMasks` to also generate Outline cutouts during unattended setup.
 
 **Toggle autostart later (without resetting `config.ini`):**
 ```powershell
@@ -146,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 
 ### Network & Disk Footprint (`update-masks.ps1`)
 
-`setup.ps1` and `uninstall.ps1` make zero network requests. Only `update-masks.ps1` downloads dependencies when new wallpapers need masks:
+`setup.ps1` (unless you opt into Outline cutouts) and `uninstall.ps1` make zero network requests. Only `update-masks.ps1` downloads dependencies when new wallpapers need masks:
 
 | Component | Source | Destination | Size | Cleanup |
 | --- | --- | --- | --- | --- |
