@@ -1,6 +1,6 @@
 # Wallpick
 
-![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?logo=windows11&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?logo=windows11&logoColor=white)
 ![Language](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Graphics](https://img.shields.io/badge/Direct3D%2011-DirectComposition-512BD4)
 ![License](https://img.shields.io/badge/license-MIT-green)
