@@ -1,14 +1,31 @@
 use std::ffi::c_void;
 
-use windows::core::{Interface, PCSTR};
+use windows::core::{Interface, HRESULT, PCSTR};
 use windows::Win32::Foundation::{BOOL, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIFactory2};
+
+const HR_DXGI_STATUS_OCCLUDED: HRESULT = HRESULT(0x087A_0001u32 as i32);
+const HR_DXGI_ERROR_DEVICE_REMOVED: HRESULT = HRESULT(0x887A_0005u32 as i32);
+const HR_DXGI_ERROR_DEVICE_HUNG: HRESULT = HRESULT(0x887A_0006u32 as i32);
+const HR_DXGI_ERROR_DEVICE_RESET: HRESULT = HRESULT(0x887A_0007u32 as i32);
+const HR_DXGI_ERROR_DRIVER_INTERNAL: HRESULT = HRESULT(0x887A_0020u32 as i32);
+
+pub fn is_occluded(hr: HRESULT) -> bool {
+    hr == HR_DXGI_STATUS_OCCLUDED
+}
+
+pub fn is_device_lost(hr: HRESULT) -> bool {
+    hr == HR_DXGI_ERROR_DEVICE_REMOVED
+        || hr == HR_DXGI_ERROR_DEVICE_HUNG
+        || hr == HR_DXGI_ERROR_DEVICE_RESET
+        || hr == HR_DXGI_ERROR_DRIVER_INTERNAL
+}
 
 pub struct D3dCore {
     pub device: ID3D11Device,
@@ -20,7 +37,8 @@ pub struct D3dCore {
 pub unsafe fn create_device() -> Result<D3dCore, String> {
     let mut device: Option<ID3D11Device> = None;
     let mut ctx: Option<ID3D11DeviceContext> = None;
-    D3D11CreateDevice(
+
+    let hw_res = D3D11CreateDevice(
         None,
         D3D_DRIVER_TYPE_HARDWARE,
         HMODULE::default(),
@@ -30,10 +48,27 @@ pub unsafe fn create_device() -> Result<D3dCore, String> {
         Some(&mut device),
         None,
         Some(&mut ctx),
-    )
-    .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-    let device = device.unwrap();
-    let ctx = ctx.unwrap();
+    );
+
+    if hw_res.is_err() {
+        device = None;
+        ctx = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut ctx),
+        )
+        .map_err(|e| format!("D3D11CreateDevice(HW+WARP): {e}"))?;
+    }
+
+    let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_string())?;
+    let ctx = ctx.ok_or_else(|| "D3D11CreateDevice returned null context".to_string())?;
     let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {e}"))?;
     let adapter = dxgi_dev.GetAdapter().map_err(|e| format!("GetAdapter: {e}"))?;
     let factory: IDXGIFactory2 = adapter
@@ -89,6 +124,21 @@ pub unsafe fn create_texture_srv(
     h: u32,
     rgba: &[u8],
 ) -> Result<ID3D11ShaderResourceView, String> {
+    if w == 0 || h == 0 {
+        return Err("invalid zero-dimension texture".into());
+    }
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "texture dimensions overflow".to_string())?;
+    if rgba.len() < expected {
+        return Err(format!(
+            "texture buffer too small: got {}, need {}",
+            rgba.len(),
+            expected
+        ));
+    }
+
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -109,7 +159,7 @@ pub unsafe fn create_texture_srv(
     let mut tex: Option<ID3D11Texture2D> = None;
     device
         .CreateTexture2D(&desc, Some(&init), Some(&mut tex))
-        .map_err(|e| format!("CreateTexture2D: {e}"))?;
+        .map_err(|e| format!("CreateTexture2D({w}x{h}): {e}"))?;
     let tex = tex.unwrap();
     let mut srv: Option<ID3D11ShaderResourceView> = None;
     device
@@ -153,6 +203,28 @@ pub unsafe fn create_cull_none_rasterizer(
     device
         .CreateRasterizerState(&desc, Some(&mut rs))
         .map_err(|e| format!("CreateRasterizerState: {e}"))?;
+    Ok(rs.unwrap())
+}
+
+pub unsafe fn create_cull_none_scissor_rasterizer(
+    device: &ID3D11Device,
+) -> Result<ID3D11RasterizerState, String> {
+    let desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: D3D11_CULL_NONE,
+        FrontCounterClockwise: BOOL(0),
+        DepthBias: 0,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: 0.0,
+        DepthClipEnable: BOOL(1),
+        ScissorEnable: BOOL(1),
+        MultisampleEnable: BOOL(0),
+        AntialiasedLineEnable: BOOL(0),
+    };
+    let mut rs: Option<ID3D11RasterizerState> = None;
+    device
+        .CreateRasterizerState(&desc, Some(&mut rs))
+        .map_err(|e| format!("CreateRasterizerState(scissor): {e}"))?;
     Ok(rs.unwrap())
 }
 

@@ -2,10 +2,11 @@ cbuffer FxUniforms : register(b0) {
     float4 p0;      // x=t, y=mode(0=contagion,1=outline), z=sw, w=sh
     float4 p1;      // x=fw, y=fh, z=lw, w=lh
     float4 p2;      // x=glow, y=lineW, z=sdRange, w=seed
-    float4 cropOld; // xy=offset, zw=scale (cover, centred)
-    float4 cropNew; // xy=offset, zw=scale (cover, centred)
+    float4 cropOld; // xy=offset, zw=scale (fit-mode mapped)
+    float4 cropNew; // xy=offset, zw=scale (fit-mode mapped)
     float4 ember;   // rgb = new palette's most vivid colour (lifted)
     float4 ink;     // rgb = new palette's lightest tone
+    float4 bgColor; // rgb = desktop background colour, a = 1.0 if Tile mode
 };
 
 Texture2D oldTex   : register(t0);
@@ -49,8 +50,30 @@ float2 cam(float2 uv, float z) {
     return 0.5 + (uv - 0.5) / z;
 }
 
+bool inUnit(float2 uv) {
+    return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+}
+
+bool isLetterboxed() {
+    if (bgColor.a > 0.5) {
+        return false;
+    }
+    return cropNew.x < -0.001 || cropNew.y < -0.001
+        || (cropNew.x + cropNew.z) > 1.001 || (cropNew.y + cropNew.w) > 1.001;
+}
+
+float3 sampleImg(Texture2D tex, float2 uv) {
+    if (bgColor.a > 0.5) {
+        return tex.SampleLevel(sampLinear, frac(uv), 0.0).rgb;
+    }
+    if (!inUnit(uv)) {
+        return bgColor.rgb;
+    }
+    return tex.SampleLevel(sampLinear, uv, 0.0).rgb;
+}
+
 float3 oldAt(float2 uv) {
-    return oldTex.SampleLevel(sampLinear, cropOld.xy + uv * cropOld.zw, 0.0).rgb;
+    return sampleImg(oldTex, cropOld.xy + uv * cropOld.zw);
 }
 
 float2 newUv(float2 uv, float z) {
@@ -90,6 +113,7 @@ float3 contagion(float2 uv) {
     float a = arrivalAt(cell);
     float flick = hash(cell);
     float3 hot = lerp(ember.rgb, float3(1.0, 1.0, 1.0), 0.18);
+    float zoom = isLetterboxed() ? 1.0 : (1.0 + 0.025 * (1.0 - escena(t)));
     float3 c;
     if (a > T) {
         c = oldAt(uv);
@@ -98,7 +122,7 @@ float3 contagion(float2 uv) {
             c = lerp(c, hot, (1.0 - ahead / 0.02) * 0.8 * glow * step(0.0, T));
         }
     } else {
-        c = newTex.SampleLevel(sampLinear, newUv(uv, 1.0 + 0.025 * (1.0 - escena(t))), 0.0).rgb;
+        c = sampleImg(newTex, newUv(uv, zoom));
         bool edge = max(max(arrivalAt(cell + float2(1.0, 0.0)), arrivalAt(cell - float2(1.0, 0.0))),
                         max(arrivalAt(cell + float2(0.0, 1.0)), arrivalAt(cell - float2(0.0, 1.0)))) > T;
         float life = saturate((T - a) / LIFE);
@@ -115,13 +139,20 @@ float3 outline(float2 uv) {
     float fw = p1.x;
     float lineW = p2.y;
     float sdRange = p2.z;
+    bool tiled = bgColor.a > 0.5;
+    bool lb = isLetterboxed();
 
-    float zCh = 1.0 + 0.03 * (1.0 - escena(t));
-    float zBg = 1.0 + 0.015 * (1.0 - escena(t));
-    float4 f = fieldTex.SampleLevel(sampLinear, newUv(uv, zCh), 0.0);
-    float sdPx = (f.b * 2.0 - 1.0) * sdRange * sw * zCh / (fw * cropNew.z);
+    float zCh = lb ? 1.0 : (1.0 + 0.03 * (1.0 - escena(t)));
+    float zBg = lb ? 1.0 : (1.0 + 0.015 * (1.0 - escena(t)));
+
+    float2 nuvCh = newUv(uv, zCh);
+    bool chValid = tiled || inUnit(nuvCh);
+    float2 maskUvCh = tiled ? frac(nuvCh) : saturate(nuvCh);
+
+    float4 f = fieldTex.SampleLevel(sampLinear, maskUvCh, 0.0);
+    float sdPx = (f.b * 2.0 - 1.0) * sdRange * sw * zCh / (fw * max(cropNew.z, 1e-4));
     float fw_sd = max(fwidth(sdPx), 1e-3);
-    float inside = saturate(0.5 - sdPx / fw_sd);
+    float inside = chValid ? saturate(0.5 - sdPx / fw_sd) : 0.0;
 
     float back = escena(t / 0.18);
     float3 st = oldAt(uv);
@@ -130,20 +161,24 @@ float3 outline(float2 uv) {
     float2 grid = float2(sw, sh) / CELL;
     float2 cuv = (floor(uv * grid) + 0.5) / grid;
 
+    float2 cNuvCh = newUv(cuv, zCh);
+    float2 cMaskCh = tiled ? frac(cNuvCh) : saturate(cNuvCh);
     float Ti = escena((t - 0.32) / 0.32) * 1.02 - 0.01;
-    float3 cIn = fieldTex.SampleLevel(sampLinear, newUv(cuv, zCh), 0.0).g <= Ti
-        ? newTex.SampleLevel(sampLinear, newUv(uv, zCh), 0.0).rgb
+    float3 cIn = (chValid && fieldTex.SampleLevel(sampLinear, cMaskCh, 0.0).g <= Ti)
+        ? sampleImg(newTex, nuvCh)
         : st;
 
+    float2 cNuvBg = newUv(cuv, zBg);
+    float2 cMaskBg = tiled ? frac(cNuvBg) : (lb ? cuv : saturate(cNuvBg));
     float To = escena((t - 0.45) / 0.50) * 1.02 - 0.01;
-    float3 cOut = surface(newUv(cuv, zBg)) <= To
-        ? newTex.SampleLevel(sampLinear, newUv(uv, zBg), 0.0).rgb
+    float3 cOut = surface(cMaskBg) <= To
+        ? sampleImg(newTex, newUv(uv, zBg))
         : st;
 
     float3 c = lerp(cOut, cIn, inside);
 
     float drawP = escena((t - 0.02) / 0.33);
-    float lp = lineTex.SampleLevel(sampLinear, newUv(uv, zCh), 0.0).r;
+    float lp = chValid ? lineTex.SampleLevel(sampLinear, maskUvCh, 0.0).r : 0.0;
     float fade = 1.0 - escena((t - 0.45) / 0.25);
     if (lp > 0.0 && lp <= drawP && fade > 0.0) {
         float d = abs(sdPx) - lineW * 0.5;
@@ -155,10 +190,10 @@ float3 outline(float2 uv) {
 
 float4 PSMain(VSOut i) : SV_Target {
     if (p0.x <= 0.0001) {
-        return float4(oldTex.SampleLevel(sampLinear, cropOld.xy + i.uv * cropOld.zw, 0.0).rgb, 1.0);
+        return float4(oldAt(i.uv), 1.0);
     }
     if (p0.x >= 0.9999) {
-        return float4(newTex.SampleLevel(sampLinear, cropNew.xy + i.uv * cropNew.zw, 0.0).rgb, 1.0);
+        return float4(sampleImg(newTex, cropNew.xy + i.uv * cropNew.zw), 1.0);
     }
     float3 c = (p0.y < 0.5) ? contagion(i.uv) : outline(i.uv);
     return float4(saturate(c), 1.0);

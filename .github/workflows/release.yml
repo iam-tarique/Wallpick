@@ -16,6 +16,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -23,10 +26,20 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked
 
+      - name: Verify standalone DLL imports
+        shell: pwsh
+        run: |
+          $deps = dumpbin /dependents target/release/wallpick.exe | Out-String
+          Write-Host $deps
+          if ($deps -match 'VCRUNTIME|MSVCP') {
+            Write-Error "Unexpected dynamic VC++ runtime dependency detected in wallpick.exe"
+            exit 1
+          }
+
       - name: Package release ZIP and SHA256SUMS.txt
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { 'v1.0.0' }
+          $tag = if ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME } else { 'v1.0.2' }
           $stage = "dist/wallpick"
           New-Item -ItemType Directory -Path "$stage/shaders", "$stage/spread", "$stage/scripts" -Force | Out-Null
           Copy-Item "target/release/wallpick.exe" "$stage/wallpick.exe"

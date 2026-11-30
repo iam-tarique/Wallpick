@@ -10,13 +10,17 @@ use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, InvalidateRect, HDC, HMONITOR,
+    MONITORINFO,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{log_err, log_info, Config};
 use crate::d3d;
-use crate::media;
+use crate::media::{self, WallpaperFit};
 
 pub const FX_OVERLAY_CLASS: PCWSTR = w!("WallpickFxOverlayWnd");
 static FX_CANCEL: AtomicBool = AtomicBool::new(false);
@@ -31,6 +35,24 @@ struct FxUniforms {
     crop_new: [f32; 4],
     ember: [f32; 4],
     ink: [f32; 4],
+    bg_color: [f32; 4],
+}
+
+struct DesktopHost {
+    parent: HWND,
+    def_view: Option<HWND>,
+    rect: RECT,
+    kind: &'static str,
+}
+
+struct MonitorView {
+    vp: D3D11_VIEWPORT,
+    scissor: RECT,
+    w: f32,
+    h: f32,
+    old_idx: usize,
+    crop_old: [f32; 4],
+    crop_new: [f32; 4],
 }
 
 struct MutexGuard {
@@ -49,6 +71,39 @@ impl Drop for MutexGuard {
     }
 }
 
+fn apply_seq_path(base_dir: &Path) -> PathBuf {
+    let thumbs_dir = base_dir.join("thumbs");
+    let _ = std::fs::create_dir_all(&thumbs_dir);
+    thumbs_dir.join("apply_seq.txt")
+}
+
+fn read_apply_ticket(base_dir: &Path) -> u64 {
+    std::fs::read_to_string(apply_seq_path(base_dir))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn claim_apply_ticket(base_dir: &Path) -> u64 {
+    let _guard = unsafe {
+        CreateMutexW(None, false, w!("Local\\wallpick_ticket_v1"))
+            .ok()
+            .map(|h| {
+                let wres = WaitForSingleObject(h, 2000);
+                let owned = wres == WAIT_OBJECT_0 || wres == WAIT_ABANDONED;
+                MutexGuard { handle: h, owned }
+            })
+    };
+    let next = read_apply_ticket(base_dir).wrapping_add(1).max(1);
+    let _ = std::fs::write(apply_seq_path(base_dir), next.to_string());
+    next
+}
+
+fn is_superseded(base_dir: &Path, ticket: u64) -> bool {
+    let latest = read_apply_ticket(base_dir);
+    latest != 0 && latest != ticket
+}
+
 unsafe extern "system" fn fx_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -57,7 +112,7 @@ unsafe extern "system" fn fx_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_CLOSE => {
+        WM_CLOSE | WM_DISPLAYCHANGE => {
             FX_CANCEL.store(true, Ordering::SeqCst);
             LRESULT(0)
         }
@@ -73,18 +128,311 @@ unsafe fn pump_messages() {
     }
 }
 
-unsafe fn ensure_below_defview(hwnd: HWND, def_view: HWND) {
-    if GetWindow(hwnd, GW_HWNDPREV).ok() != Some(def_view) {
-        let _ = SetWindowPos(
-            hwnd,
-            def_view,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+unsafe fn ensure_z_order(hwnd: HWND, def_view: Option<HWND>) {
+    if let Some(dv) = def_view {
+        if GetWindow(hwnd, GW_HWNDPREV).ok() != Some(dv) {
+            let _ = SetWindowPos(
+                hwnd,
+                dv,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
     }
+}
+
+struct WorkerSearch {
+    progman: HWND,
+    workerw: Option<HWND>,
+}
+
+unsafe extern "system" fn find_workerw_behind_defview(top: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut WorkerSearch);
+    if top == ctx.progman {
+        return BOOL(1);
+    }
+    if let Ok(dv) = FindWindowExW(top, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) {
+        if !dv.0.is_null() {
+            if let Ok(ww) = FindWindowExW(HWND::default(), top, w!("WorkerW"), PCWSTR::null()) {
+                if !ww.0.is_null() {
+                    ctx.workerw = Some(ww);
+                    return BOOL(0);
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn resolve_desktop_host() -> Result<DesktopHost, String> {
+    let progman = FindWindowW(w!("Progman"), PCWSTR::null())
+        .map_err(|e| format!("FindWindowW(Progman): {e}"))?;
+
+    let mut msg_res: usize = 0;
+    let _ = SendMessageTimeoutW(
+        progman,
+        0x052C,
+        WPARAM(0xD),
+        LPARAM(1),
+        SMTO_NORMAL,
+        1000,
+        Some(&mut msg_res),
+    );
+
+    // 1. Classic Win10 / Win11 23H2 path: SHELLDLL_DefView sits in a top-level WorkerW,
+    //    and an empty WorkerW sibling immediately follows it behind the desktop icons.
+    let mut search = WorkerSearch {
+        progman,
+        workerw: None,
+    };
+    let _ = EnumWindows(
+        Some(find_workerw_behind_defview),
+        LPARAM(&mut search as *mut WorkerSearch as isize),
+    );
+
+    // Fallback trigger for older Win10 builds if WorkerW wasn't spawned yet and Progman isn't raised
+    if search.workerw.is_none() {
+        let progman_has_child_ww =
+            FindWindowExW(progman, HWND::default(), w!("WorkerW"), PCWSTR::null())
+                .map(|h| !h.0.is_null())
+                .unwrap_or(false);
+        if !progman_has_child_ww {
+            let _ = SendMessageTimeoutW(
+                progman,
+                0x052C,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                1000,
+                Some(&mut msg_res),
+            );
+            let _ = EnumWindows(
+                Some(find_workerw_behind_defview),
+                LPARAM(&mut search as *mut WorkerSearch as isize),
+            );
+        }
+    }
+
+    if let Some(workerw) = search.workerw {
+        if !IsWindowVisible(workerw).as_bool() {
+            let _ = ShowWindow(workerw, SW_SHOWNOACTIVATE);
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(workerw, &mut wr).is_ok() && wr.right > wr.left && wr.bottom > wr.top {
+            return Ok(DesktopHost {
+                parent: workerw,
+                def_view: None,
+                rect: wr,
+                kind: "workerw",
+            });
+        }
+    }
+
+    // 2. Win11 24H2+ raised desktop (and Win10 without animations): SHELLDLL_DefView stays in Progman.
+    let def_view = FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
+        .map_err(|e| format!("FindWindowExW(SHELLDLL_DefView): {e}"))?;
+    let mut pr = RECT::default();
+    GetWindowRect(progman, &mut pr).map_err(|e| format!("GetWindowRect(Progman): {e}"))?;
+    Ok(DesktopHost {
+        parent: progman,
+        def_view: Some(def_view),
+        rect: pr,
+        kind: "progman",
+    })
+}
+
+unsafe extern "system" fn cancel_fx_enum_proc(top: HWND, _lparam: LPARAM) -> BOOL {
+    if let Ok(child) = FindWindowExW(top, HWND::default(), FX_OVERLAY_CLASS, PCWSTR::null()) {
+        if !child.0.is_null() {
+            let _ = PostMessageW(child, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    BOOL(1)
+}
+
+unsafe fn cancel_active_transition() {
+    if let Ok(top) = FindWindowW(FX_OVERLAY_CLASS, PCWSTR::null()) {
+        if !top.0.is_null() {
+            let _ = PostMessageW(top, WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    let _ = EnumWindows(Some(cancel_fx_enum_proc), LPARAM(0));
+}
+
+unsafe extern "system" fn enum_monitor_rects(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<RECT>);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        list.push(mi.rcMonitor);
+    }
+    BOOL(1)
+}
+
+unsafe fn get_monitor_rects(fallback: RECT) -> Vec<RECT> {
+    let mut rects: Vec<RECT> = Vec::new();
+    let _ = EnumDisplayMonitors(
+        HDC::default(),
+        None,
+        Some(enum_monitor_rects),
+        LPARAM(&mut rects as *mut Vec<RECT> as isize),
+    );
+    if rects.is_empty() {
+        rects.push(fallback);
+    }
+    rects
+}
+
+fn rect_eq(a: RECT, b: RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+fn span_slice(base: [f32; 4], lx: i32, ly: i32, mw: u32, mh: u32, sw: u32, sh: u32) -> [f32; 4] {
+    let sw_f = sw.max(1) as f32;
+    let sh_f = sh.max(1) as f32;
+    let u0 = lx as f32 / sw_f;
+    let v0 = ly as f32 / sh_f;
+    let us = mw as f32 / sw_f;
+    let vs = mh as f32 / sh_f;
+    [
+        base[0] + u0 * base[2],
+        base[1] + v0 * base[3],
+        us * base[2],
+        vs * base[3],
+    ]
+}
+
+unsafe fn build_monitor_views(
+    host_hwnd: HWND,
+    host_rect: RECT,
+    sw: u32,
+    sh: u32,
+    rects: &[RECT],
+    rect_old_idx: &[usize],
+    old_orig_dims: &[(u32, u32)],
+    nw: u32,
+    nh: u32,
+    fit: WallpaperFit,
+) -> Vec<MonitorView> {
+    let mut origin = POINT { x: 0, y: 0 };
+    if !ClientToScreen(host_hwnd, &mut origin).as_bool() {
+        origin = POINT {
+            x: host_rect.left,
+            y: host_rect.top,
+        };
+    }
+
+    let span_new = media::cover_crop(nw, nh, sw, sh);
+    let mut views = Vec::with_capacity(rects.len());
+
+    for (i, &mr) in rects.iter().enumerate() {
+        let lx = (mr.left - origin.x).clamp(0, sw as i32);
+        let ly = (mr.top - origin.y).clamp(0, sh as i32);
+        let rx = (mr.right - origin.x).clamp(lx, sw as i32);
+        let ry = (mr.bottom - origin.y).clamp(ly, sh as i32);
+        let mw = (rx - lx) as u32;
+        let mh = (ry - ly) as u32;
+        if mw == 0 || mh == 0 {
+            continue;
+        }
+        let old_idx = rect_old_idx.get(i).copied().unwrap_or(0);
+        let (ow, oh) = old_orig_dims.get(old_idx).copied().unwrap_or((sw, sh));
+        let (crop_old, crop_new) = if fit == WallpaperFit::Span {
+            let span_old = media::cover_crop(ow, oh, sw, sh);
+            (
+                span_slice(span_old, lx, ly, mw, mh, sw, sh),
+                span_slice(span_new, lx, ly, mw, mh, sw, sh),
+            )
+        } else {
+            let max_cap = sw.max(sh);
+            let (eff_ow, eff_oh) = if matches!(fit, WallpaperFit::Center | WallpaperFit::Tile) {
+                media::windows_transcoded_dims(ow, oh, max_cap)
+            } else {
+                (ow, oh)
+            };
+            let (eff_nw, eff_nh) = if matches!(fit, WallpaperFit::Center | WallpaperFit::Tile) {
+                media::windows_transcoded_dims(nw, nh, max_cap)
+            } else {
+                (nw, nh)
+            };
+            (
+                media::fit_crop_at(eff_ow, eff_oh, mr.left, mr.top, mw, mh, fit),
+                media::fit_crop_at(eff_nw, eff_nh, mr.left, mr.top, mw, mh, fit),
+            )
+        };
+        views.push(MonitorView {
+            vp: D3D11_VIEWPORT {
+                TopLeftX: lx as f32,
+                TopLeftY: ly as f32,
+                Width: mw as f32,
+                Height: mh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            },
+            scissor: RECT {
+                left: lx,
+                top: ly,
+                right: rx,
+                bottom: ry,
+            },
+            w: mw as f32,
+            h: mh as f32,
+            old_idx,
+            crop_old,
+            crop_new,
+        });
+    }
+
+    if views.is_empty() {
+        let (ow, oh) = old_orig_dims.first().copied().unwrap_or((sw, sh));
+        views.push(MonitorView {
+            vp: D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: sw as f32,
+                Height: sh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            },
+            scissor: RECT {
+                left: 0,
+                top: 0,
+                right: sw as i32,
+                bottom: sh as i32,
+            },
+            w: sw as f32,
+            h: sh as f32,
+            old_idx: 0,
+            crop_old: {
+                let (ew, eh) = if matches!(fit, WallpaperFit::Center | WallpaperFit::Tile) {
+                    media::windows_transcoded_dims(ow, oh, sw.max(sh))
+                } else {
+                    (ow, oh)
+                };
+                media::fit_crop_at(ew, eh, 0, 0, sw, sh, fit)
+            },
+            crop_new: {
+                let (ew, eh) = if matches!(fit, WallpaperFit::Center | WallpaperFit::Tile) {
+                    media::windows_transcoded_dims(nw, nh, sw.max(sh))
+                } else {
+                    (nw, nh)
+                };
+                media::fit_crop_at(ew, eh, 0, 0, sw, sh, fit)
+            },
+        });
+    }
+
+    views
 }
 
 fn pick_maps(base_dir: &Path, new_path: &Path) -> Result<(bool, PathBuf, PathBuf), String> {
@@ -119,15 +467,92 @@ fn run_gpu_transition(
     cfg: &Config,
     old_path: &Path,
     new_path: &Path,
-    staged_path: &Path,
-) -> Result<bool, String> {
+    ticket: u64,
+) -> Result<(bool, Option<PathBuf>), String> {
     FX_CANCEL.store(false, Ordering::SeqCst);
+    if is_superseded(base_dir, ticket) {
+        return Ok((false, None));
+    }
+
+    let style = media::get_desktop_wallpaper_style();
     let (is_outline, field_path, line_path) = pick_maps(base_dir, new_path)?;
-    let (ow, oh, old_rgba) = media::load_rgba(old_path)?;
-    let (nw, nh, new_rgba) = media::load_rgba(new_path)?;
-    let (fw, fh, field_rgba) = media::load_rgba(&field_path)?;
-    let (lw, lh, line_rgba) = media::load_rgba(&line_path)?;
+    let host = unsafe { resolve_desktop_host()? };
+    let sw = (host.rect.right - host.rect.left).max(1) as u32;
+    let sh = (host.rect.bottom - host.rect.top).max(1) as u32;
+    let mon_rects = unsafe { get_monitor_rects(host.rect) };
+
+    // Resolve per-monitor old wallpapers (deduplicated so identical monitors decode once)
+    let per_mon_wps = if mon_rects.len() > 1 {
+        media::get_monitor_wallpapers()
+    } else {
+        Vec::new()
+    };
+    let mut unique_old_paths: Vec<PathBuf> = vec![old_path.to_path_buf()];
+    let mut rect_old_idx: Vec<usize> = Vec::with_capacity(mon_rects.len());
+    for &mr in &mon_rects {
+        let matched = per_mon_wps
+            .iter()
+            .find(|(r, _)| rect_eq(*r, mr))
+            .map(|(_, p)| p);
+        if let Some(mp) = matched {
+            if let Some(pos) = unique_old_paths.iter().position(|u| u == mp) {
+                rect_old_idx.push(pos);
+            } else {
+                unique_old_paths.push(mp.clone());
+                rect_old_idx.push(unique_old_paths.len() - 1);
+            }
+        } else {
+            rect_old_idx.push(0);
+        }
+    }
+
+    let (old_decoded, new_res, field_res, line_res) = std::thread::scope(|s| {
+        let old_handles: Vec<_> = unique_old_paths
+            .iter()
+            .map(|p| s.spawn(move || media::load_rgba_with_orig_size(p)))
+            .collect();
+        let h_new = s.spawn(|| media::load_rgba_with_orig_size(new_path));
+        let h_field = s.spawn(|| media::load_rgba(&field_path));
+        let h_line = s.spawn(|| media::load_rgba(&line_path));
+        let olds: Vec<_> = old_handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("old decode panicked".into())))
+            .collect();
+        (
+            olds,
+            h_new.join().unwrap_or_else(|_| Err("new decode panicked".into())),
+            h_field.join().unwrap_or_else(|_| Err("field decode panicked".into())),
+            h_line.join().unwrap_or_else(|_| Err("line decode panicked".into())),
+        )
+    });
+
+    let mut old_imgs = Vec::with_capacity(old_decoded.len());
+    let mut old_orig_dims = Vec::with_capacity(old_decoded.len());
+    for (idx, res) in old_decoded.into_iter().enumerate() {
+        match res {
+            Ok((w, h, ow, oh, rgba)) => {
+                old_orig_dims.push((ow, oh));
+                old_imgs.push(Some((w, h, rgba)));
+            }
+            Err(e) => {
+                if idx == 0 {
+                    return Err(e);
+                }
+                log_err(&format!("per-monitor old decode fallback: {e}"));
+                old_orig_dims.push(old_orig_dims[0]);
+                old_imgs.push(None);
+            }
+        }
+    }
+
+    let (nw, nh, orig_nw, orig_nh, new_rgba) = new_res?;
+    let (fw, fh, field_rgba) = field_res?;
+    let (lw, lh, line_rgba) = line_res?;
     let (ember, ink) = media::extract_ember_ink(nw, nh, &new_rgba, cfg.outline_color);
+
+    if is_superseded(base_dir, ticket) {
+        return Ok((false, None));
+    }
 
     let shader_src = std::fs::read_to_string(base_dir.join("shaders").join("wallfx.hlsl"))
         .map_err(|e| format!("read shaders/wallfx.hlsl: {e}"))?;
@@ -139,27 +564,6 @@ fn run_gpu_transition(
         / 1000.0;
 
     unsafe {
-        let progman = FindWindowW(w!("Progman"), PCWSTR::null())
-            .map_err(|e| format!("FindWindowW(Progman): {e}"))?;
-        let mut msg_res: usize = 0;
-        let _ = SendMessageTimeoutW(
-            progman,
-            0x052C,
-            WPARAM(0xD),
-            LPARAM(1),
-            SMTO_NORMAL,
-            1000,
-            Some(&mut msg_res),
-        );
-        let def_view =
-            FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
-                .map_err(|e| format!("FindWindowExW(SHELLDLL_DefView): {e}"))?;
-
-        let mut pr = RECT::default();
-        GetWindowRect(progman, &mut pr).map_err(|e| format!("GetWindowRect(Progman): {e}"))?;
-        let sw = (pr.right - pr.left).max(1) as u32;
-        let sh = (pr.bottom - pr.top).max(1) as u32;
-
         let hinst = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -170,8 +574,15 @@ fn run_gpu_transition(
         };
         let _ = RegisterClassExW(&wc);
 
+        // Match WS_EX_NOREDIRECTIONBITMAP to the host parent (Win11 24H2 Progman uses it; Win10 WorkerW does not)
+        let parent_ex = GetWindowLongPtrW(host.parent, GWL_EXSTYLE) as u32;
+        let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        if (parent_ex & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
+            ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+        }
+
         let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
+            ex_style,
             FX_OVERLAY_CLASS,
             w!("wallpick_fx"),
             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -186,32 +597,40 @@ fn run_gpu_transition(
         )
         .map_err(|e| format!("CreateWindowExW: {e}"))?;
 
-        struct HwndGuard(HWND);
+        struct HwndGuard {
+            hwnd: HWND,
+            parent: HWND,
+        }
         impl Drop for HwndGuard {
             fn drop(&mut self) {
                 unsafe {
-                    let _ = DestroyWindow(self.0);
+                    let _ = DestroyWindow(self.hwnd);
+                    let _ = InvalidateRect(self.parent, None, true);
                 }
             }
         }
-        let _guard = HwndGuard(hwnd);
+        let _guard = HwndGuard {
+            hwnd,
+            parent: host.parent,
+        };
 
         SetWindowLongPtrW(
             hwnd,
             GWL_STYLE,
             (WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN).0 as isize,
         );
-        SetParent(hwnd, progman).map_err(|e| format!("SetParent(Progman): {e}"))?;
+        SetParent(hwnd, host.parent).map_err(|e| format!("SetParent({}): {e}", host.kind))?;
+        let insert_after = host.def_view.unwrap_or(HWND_TOP);
         SetWindowPos(
             hwnd,
-            def_view,
+            insert_after,
             0,
             0,
             sw as i32,
             sh as i32,
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
-        .map_err(|e| format!("SetWindowPos(below DefView): {e}"))?;
+        .map_err(|e| format!("SetWindowPos({}): {e}", host.kind))?;
 
         let core = d3d::create_device()?;
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -255,141 +674,196 @@ fn run_gpu_transition(
         let ps = ps.unwrap();
 
         let cb = d3d::create_constant_buffer::<FxUniforms>(&core.device)?;
-        let rs = d3d::create_cull_none_rasterizer(&core.device)?;
+        let rs = d3d::create_cull_none_scissor_rasterizer(&core.device)?;
         let samp_lin = d3d::create_sampler(&core.device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
         let samp_pt = d3d::create_sampler(&core.device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
 
-        let old_srv = d3d::create_texture_srv(&core.device, ow, oh, &old_rgba)?;
+        let mut old_srvs: Vec<ID3D11ShaderResourceView> = Vec::with_capacity(old_imgs.len());
+        for (idx, opt_img) in old_imgs.iter().enumerate() {
+            if let Some((w, h, rgba)) = opt_img {
+                old_srvs.push(d3d::create_texture_srv(&core.device, *w, *h, rgba)?);
+            } else if idx > 0 {
+                old_srvs.push(old_srvs[0].clone());
+            }
+        }
         let new_srv = d3d::create_texture_srv(&core.device, nw, nh, &new_rgba)?;
         let field_srv = d3d::create_texture_srv(&core.device, fw, fh, &field_rgba)?;
         let line_srv = d3d::create_texture_srv(&core.device, lw, lh, &line_rgba)?;
 
-        let vp = D3D11_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: sw as f32,
-            Height: sh as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let crop_old = media::cover_crop(ow, oh, sw, sh);
-        let crop_new = media::cover_crop(nw, nh, sw, sh);
+        let views = build_monitor_views(
+            host.parent,
+            host.rect,
+            sw,
+            sh,
+            &mon_rects,
+            &rect_old_idx,
+            &old_orig_dims,
+            orig_nw,
+            orig_nh,
+            style.fit,
+        );
         let mode_f = if is_outline { 1.0 } else { 0.0 };
+        let bg_color = [
+            style.bg_rgb[0],
+            style.bg_rgb[1],
+            style.bg_rgb[2],
+            if style.fit == WallpaperFit::Tile { 1.0 } else { 0.0 },
+        ];
+        let clear_rgba = [style.bg_rgb[0], style.bg_rgb[1], style.bg_rgb[2], 1.0];
 
         let draw_frame = |t: f32| -> Result<(), String> {
-            let uniforms = FxUniforms {
-                p0: [t, mode_f, sw as f32, sh as f32],
-                p1: [fw as f32, fh as f32, lw as f32, lh as f32],
-                p2: [0.9, 1.5, 16.0, seed],
-                crop_old,
-                crop_new,
-                ember,
-                ink,
-            };
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            core.ctx
-                .Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .map_err(|e| format!("Map CB: {e}"))?;
-            std::ptr::copy_nonoverlapping(&uniforms, mapped.pData as *mut FxUniforms, 1);
-            core.ctx.Unmap(&cb, 0);
-
             core.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            core.ctx.RSSetViewports(Some(&[vp]));
+            core.ctx.ClearRenderTargetView(&rtv, &clear_rgba);
             core.ctx.RSSetState(&rs);
             core.ctx.VSSetShader(&vs, None);
             core.ctx.PSSetShader(&ps, None);
-            core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-            core.ctx.PSSetShaderResources(
-                0,
-                Some(&[
-                    Some(old_srv.clone()),
-                    Some(new_srv.clone()),
-                    Some(field_srv.clone()),
-                    Some(line_srv.clone()),
-                ]),
-            );
             core.ctx
                 .PSSetSamplers(0, Some(&[Some(samp_lin.clone()), Some(samp_pt.clone())]));
             core.ctx
                 .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            core.ctx.Draw(3, 0);
 
-            swap_chain
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .map_err(|e| format!("Present: {e}"))
+            for mv in &views {
+                let old_srv = old_srvs.get(mv.old_idx).unwrap_or(&old_srvs[0]);
+                let uniforms = FxUniforms {
+                    p0: [t, mode_f, mv.w, mv.h],
+                    p1: [fw as f32, fh as f32, lw as f32, lh as f32],
+                    p2: [0.9, 1.5, 16.0, seed],
+                    crop_old: mv.crop_old,
+                    crop_new: mv.crop_new,
+                    ember,
+                    ink,
+                    bg_color,
+                };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                core.ctx
+                    .Map(&cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .map_err(|e| format!("Map CB: {e}"))?;
+                std::ptr::copy_nonoverlapping(&uniforms, mapped.pData as *mut FxUniforms, 1);
+                core.ctx.Unmap(&cb, 0);
+
+                core.ctx.RSSetViewports(Some(&[mv.vp]));
+                core.ctx.RSSetScissorRects(Some(&[mv.scissor]));
+                core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+                core.ctx.PSSetShaderResources(
+                    0,
+                    Some(&[
+                        Some(old_srv.clone()),
+                        Some(new_srv.clone()),
+                        Some(field_srv.clone()),
+                        Some(line_srv.clone()),
+                    ]),
+                );
+                core.ctx.Draw(3, 0);
+            }
+
+            let hr = swap_chain.Present(1, DXGI_PRESENT(0));
+            if d3d::is_occluded(hr) {
+                std::thread::sleep(Duration::from_millis(16));
+                return Ok(());
+            }
+            if d3d::is_device_lost(hr) {
+                return Err(format!("GPU device lost/reset during Present: {hr:?}"));
+            }
+            hr.ok().map_err(|e| format!("Present: {e}"))
         };
+
+        if is_superseded(base_dir, ticket) {
+            return Ok((false, None));
+        }
 
         // 1. Commit two opaque t=0.0 frames (exact old wallpaper) to DWM
         draw_frame(0.0)?;
         draw_frame(0.0)?;
 
-        // 2. Fire SPI_SETDESKWALLPAPER underneath with 1ms sub-frame Z-lock
+        // 2. Stage (if WebP/GIF) and apply SPI_SETDESKWALLPAPER concurrently while animation runs
         let spi_done = Arc::new(AtomicBool::new(false));
         let spi_flag = spi_done.clone();
-        let target = staged_path.to_path_buf();
+        let bg_base = base_dir.to_path_buf();
+        let bg_new = new_path.to_path_buf();
         let spi_t0 = Instant::now();
         let spi_handle = std::thread::spawn(move || {
-            let r = media::set_desktop_wallpaper(&target);
+            let res = (|| -> Result<(bool, Option<PathBuf>), String> {
+                if is_superseded(&bg_base, ticket) {
+                    return Ok((false, None));
+                }
+                let staged = media::prepare_system_apply_path(&bg_base, &bg_new)?;
+                if is_superseded(&bg_base, ticket) {
+                    return Ok((false, Some(staged)));
+                }
+                media::set_desktop_wallpaper(&staged)?;
+                Ok((true, Some(staged)))
+            })();
             spi_flag.store(true, Ordering::SeqCst);
-            r
+            res
         });
-
-        while !spi_done.load(Ordering::SeqCst) {
-            pump_messages();
-            ensure_below_defview(hwnd, def_view);
-            if spi_t0.elapsed() > Duration::from_secs(5) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let spi_done_at = Instant::now();
-        ensure_below_defview(hwnd, def_view);
 
         // Save current.txt immediately so reopening the picker right away pre-selects the new wallpaper
         media::save_current_wallpaper(base_dir, new_path);
 
-        // 3. Play full 1:1 pocket-dots shader (1800ms contagion / 2000ms outline)
+        // 3. Play full 1:1 pocket-dots shader immediately without waiting on Explorer's SPI queue
         let dur_ms = cfg.transition_duration_ms(is_outline);
         let duration = Duration::from_millis(dur_ms);
         let t_start = Instant::now();
+        let mut spi_done_at: Option<Instant> = None;
+        let mut spi_ms: u128 = 0;
 
         loop {
             pump_messages();
-            if FX_CANCEL.load(Ordering::SeqCst) {
+            if FX_CANCEL.load(Ordering::SeqCst) || is_superseded(base_dir, ticket) {
                 break;
             }
-            ensure_below_defview(hwnd, def_view);
+            if spi_done_at.is_none() && spi_done.load(Ordering::SeqCst) {
+                spi_done_at = Some(Instant::now());
+                spi_ms = spi_t0.elapsed().as_millis();
+            }
+
+            ensure_z_order(hwnd, host.def_view);
 
             let t =
                 ((Instant::now() - t_start).as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
-            draw_frame(t)?;
-
-            if t >= 1.0 && spi_done_at.elapsed() >= Duration::from_millis(900) {
+            if let Err(e) = draw_frame(t) {
+                log_err(&format!("fx frame interrupted (completing cleanly): {e}"));
                 break;
+            }
+            ensure_z_order(hwnd, host.def_view);
+
+            if t >= 1.0 {
+                let settled = spi_done_at
+                    .map(|done| done.elapsed() >= Duration::from_millis(900))
+                    .unwrap_or(false);
+                if settled || spi_t0.elapsed() >= Duration::from_secs(6) {
+                    break;
+                }
             }
         }
 
-        let spi_ok = match spi_handle.join() {
-            Ok(Ok(())) => true,
+        let (spi_ok, staged_opt) = match spi_handle.join() {
+            Ok(Ok(pair)) => pair,
             Ok(Err(e)) => {
                 log_err(&format!("background SPI failed: {e}"));
-                false
+                (false, None)
             }
             Err(_) => {
                 log_err("background SPI thread panicked");
-                false
+                (false, None)
             }
         };
 
         log_info(&format!(
-            "fx complete mode={} dur={}ms canceled={} target={}",
+            "fx complete host={} fit={:?} mode={} monitors={} canvas={}x{} dur={}ms spi={}ms canceled={} superseded={} target={}",
+            host.kind,
+            style.fit,
             if is_outline { "outline" } else { "contagion" },
+            views.len(),
+            sw,
+            sh,
             dur_ms,
+            spi_ms,
             FX_CANCEL.load(Ordering::SeqCst),
+            is_superseded(base_dir, ticket),
             new_path.display()
         ));
-        Ok(spi_ok)
+        Ok((spi_ok, staged_opt))
     }
 }
 
@@ -400,49 +874,85 @@ pub fn apply_wallpaper(base_dir: &Path, cfg: &Config, target_path: &Path) -> Res
         return Err(msg);
     }
 
-    // If an earlier transition is currently playing, tell it to finish early and wait cleanly on mutex
+    let my_ticket = claim_apply_ticket(base_dir);
+
+    // Signal any currently playing transition to stop immediately
     unsafe {
-        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null()) {
-            if let Ok(prev_fx) =
-                FindWindowExW(progman, HWND::default(), FX_OVERLAY_CLASS, PCWSTR::null())
-            {
-                if !prev_fx.0.is_null() {
-                    let _ = PostMessageW(prev_fx, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
+        cancel_active_transition();
     }
 
     let _mutex_guard = unsafe {
-        CreateMutexW(None, false, w!("Local\\wallpick_apply_v1"))
-            .ok()
-            .map(|h| {
-                let wres = WaitForSingleObject(h, 4000);
-                let owned = wres == WAIT_OBJECT_0 || wres == WAIT_ABANDONED;
-                MutexGuard { handle: h, owned }
-            })
+        match CreateMutexW(None, false, w!("Local\\wallpick_apply_v1")) {
+            Ok(h) => {
+                let wait_t0 = Instant::now();
+                let mut owned = false;
+                loop {
+                    if is_superseded(base_dir, my_ticket) {
+                        let _ = CloseHandle(h);
+                        log_info(&format!(
+                            "apply skipped (superseded while queued, ticket={my_ticket})"
+                        ));
+                        return Ok(());
+                    }
+                    let wres = WaitForSingleObject(h, 100);
+                    if wres == WAIT_OBJECT_0 || wres == WAIT_ABANDONED {
+                        owned = true;
+                        break;
+                    }
+                    cancel_active_transition();
+                    if wait_t0.elapsed() > Duration::from_secs(6) {
+                        break;
+                    }
+                }
+                Some(MutexGuard { handle: h, owned })
+            }
+            Err(_) => None,
+        }
     };
 
-    let staged_path = media::prepare_system_apply_path(base_dir, target_path)?;
+    if is_superseded(base_dir, my_ticket) {
+        log_info(&format!(
+            "apply skipped (superseded before start, ticket={my_ticket})"
+        ));
+        return Ok(());
+    }
+
     let old_path = media::current_wallpaper_path(base_dir);
 
     let mut desktop_applied = false;
+    let mut staged_path: Option<PathBuf> = None;
     if let Some(old) = old_path {
-        match run_gpu_transition(base_dir, cfg, &old, target_path, &staged_path) {
-            Ok(applied) => desktop_applied = applied,
+        match run_gpu_transition(base_dir, cfg, &old, target_path, my_ticket) {
+            Ok((applied, staged)) => {
+                desktop_applied = applied;
+                staged_path = staged;
+            }
             Err(e) => log_err(&format!("GPU transition failed (falling back): {e}")),
         }
     }
 
+    if is_superseded(base_dir, my_ticket) {
+        log_info(&format!(
+            "apply superseded after fx (ticket={my_ticket})"
+        ));
+        return Ok(());
+    }
+
+    let final_staged = match staged_path {
+        Some(p) => p,
+        None => media::prepare_system_apply_path(base_dir, target_path)?,
+    };
+
     if !desktop_applied {
-        media::set_desktop_wallpaper(&staged_path)?;
-        log_info(&format!("fallback SPI apply OK: {}", staged_path.display()));
+        media::set_desktop_wallpaper(&final_staged)?;
+        log_info(&format!("fallback SPI apply OK: {}", final_staged.display()));
     }
 
     media::save_current_wallpaper(base_dir, target_path);
+    drop(_mutex_guard);
 
     // Spawn Lock Screen sync detached so --apply exits immediately at animation end (0ms tail lag)
-    let lock_copy = media::prepare_lockscreen_copy(base_dir, &staged_path);
+    let lock_copy = media::prepare_lockscreen_copy(base_dir, &final_staged);
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = Command::new(exe).arg("--lockscreen").arg(&lock_copy).spawn() {
             log_err(&format!("failed to spawn --lockscreen: {e}"));

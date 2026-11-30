@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -85,6 +86,7 @@ struct PickerState {
     card_w: f32,
     card_h: f32,
     card_gap: f32,
+    focus_lift: f32,
     should_exit: bool,
     dirty: bool,
 }
@@ -152,7 +154,7 @@ impl PickerState {
         let scale = (0.76 + 0.24 * (1.0 - (ad * 0.85).min(1.0))) * pop_scale;
         let stride = self.card_w * 0.88 + self.card_gap;
         let cx = self.win_w * 0.5 + d * stride;
-        let cy = self.win_h * 0.5 - focus * 10.0;
+        let cy = self.win_h * 0.5 - focus * self.focus_lift;
         let w = self.card_w * scale;
         let h = self.card_h * scale;
         (cx - w * 0.5, cy - h * 0.5, w, h, focus)
@@ -192,7 +194,7 @@ unsafe extern "system" fn carousel_wnd_proc(
 
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_CLOSE => {
+        WM_CLOSE | WM_DISPLAYCHANGE => {
             st.begin_close(None);
             return LRESULT(0);
         }
@@ -358,9 +360,31 @@ pub fn run_picker_with_cache(
             return Err("GetMonitorInfoW failed".into());
         }
 
-        let work_w = (mi.rcWork.right - mi.rcWork.left).max(640);
-        let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(400);
-        let band_h = ((cfg.card_height as i32) + 200).min(work_h - 80).max(320);
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let dpi_scale = (dpi_x as f32 / 96.0).clamp(0.75, 3.0);
+
+        let work_w = (mi.rcWork.right - mi.rcWork.left).max(320);
+        let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(240);
+
+        let mut card_w = (cfg.card_width as f32) * dpi_scale;
+        let mut card_h = (cfg.card_height as f32) * dpi_scale;
+        let max_card_w = (work_w as f32) * 0.72;
+        let max_card_h = (work_h as f32) * 0.60;
+        let fit_ratio = (max_card_w / card_w).min(max_card_h / card_h).min(1.0);
+        card_w *= fit_ratio;
+        card_h *= fit_ratio;
+        let ui_scale = dpi_scale * fit_ratio;
+        let card_gap = (cfg.card_gap as f32) * ui_scale;
+        let corner_radius = (14.0 * ui_scale).clamp(6.0, 28.0);
+        let shadow_pad = (40.0 * ui_scale).clamp(20.0, 80.0);
+        let focus_lift = 10.0 * ui_scale;
+
+        let margin_y = (40.0 * dpi_scale).round() as i32;
+        let band_h = ((card_h + 200.0 * ui_scale).round() as i32)
+            .min((work_h - margin_y).max(240))
+            .max(240);
         let win_x = mi.rcWork.left;
         let win_y = mi.rcWork.top + (work_h - band_h) / 2;
 
@@ -391,6 +415,17 @@ pub fn run_picker_with_cache(
         )
         .map_err(|e| format!("CreateWindowExW(carousel): {e}"))?;
 
+        struct CarouselHwndGuard(HWND);
+        impl Drop for CarouselHwndGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+        let _hwnd_guard = CarouselHwndGuard(hwnd);
+
         let core = d3d::create_device()?;
 
         let mut items = Vec::with_capacity(cache.thumbs.len());
@@ -405,7 +440,6 @@ pub fn run_picker_with_cache(
             }
         }
         if items.is_empty() {
-            let _ = DestroyWindow(hwnd);
             return Err("no GPU textures created".into());
         }
 
@@ -490,9 +524,10 @@ pub fn run_picker_with_cache(
             chosen: None,
             win_w: work_w as f32,
             win_h: band_h as f32,
-            card_w: cfg.card_width as f32,
-            card_h: cfg.card_height as f32,
-            card_gap: cfg.card_gap as f32,
+            card_w,
+            card_h,
+            card_gap,
+            focus_lift,
             should_exit: false,
             dirty: true,
         });
@@ -509,9 +544,10 @@ pub fn run_picker_with_cache(
         let _ = SetFocus(hwnd);
 
         log_info(&format!(
-            "carousel opened in {} ms ({} items)",
+            "carousel opened in {} ms ({} items, dpi={}x)",
             open_t0.elapsed().as_millis(),
-            state.items.len()
+            state.items.len(),
+            dpi_scale
         ));
 
         let vp = D3D11_VIEWPORT {
@@ -526,6 +562,7 @@ pub fn run_picker_with_cache(
         let mut last_tick = Instant::now();
         let mut last_opacity = -1.0f32;
         let mut launched = false;
+        let cull_pad = shadow_pad + 10.0;
 
         loop {
             let mut msg = MSG::default();
@@ -633,14 +670,14 @@ pub fn run_picker_with_cache(
 
                 for slot in order {
                     let (x, y, w, h, focus) = state.card_rect(slot, pop_scale);
-                    if x + w + 50.0 < 0.0 || x - 50.0 > state.win_w {
+                    if x + w + cull_pad < 0.0 || x - cull_pad > state.win_w {
                         continue;
                     }
                     let item = &state.items[state.filtered[slot]];
                     let hover = if state.hovered_slot == Some(slot) { 1.0 } else { 0.0 };
                     let uniforms = CardUniforms {
                         rect: [x, y, w, h],
-                        screen: [state.win_w, state.win_h, 14.0, 40.0],
+                        screen: [state.win_w, state.win_h, corner_radius, shadow_pad],
                         style: [focus, fade, hover, 0.0],
                         border: [
                             1.0,
@@ -669,7 +706,14 @@ pub fn run_picker_with_cache(
                     core.ctx.Draw(4, 0);
                 }
 
-                let _ = swap_chain.Present(1, DXGI_PRESENT(0));
+                let hr = swap_chain.Present(1, DXGI_PRESENT(0));
+                if d3d::is_device_lost(hr) {
+                    log_err(&format!("carousel GPU device lost/reset: {hr:?}"));
+                    break;
+                }
+                if d3d::is_occluded(hr) {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
             } else if state.phase == Phase::Open && !scrolling {
                 // Zero CPU/GPU spin when carousel is open and stationary
                 let _ = WaitMessage();
@@ -678,7 +722,6 @@ pub fn run_picker_with_cache(
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(hwnd);
     }
 
     Ok(())

@@ -69,9 +69,9 @@ fn expand_env(raw: &str) -> String {
         if out.to_ascii_uppercase().contains(&token) {
             if let Ok(val) = std::env::var(key) {
                 let mut res = String::with_capacity(out.len() + val.len());
-                let lower_out = out.to_ascii_uppercase();
+                let upper_out = out.to_ascii_uppercase();
                 let mut i = 0;
-                while let Some(pos) = lower_out[i..].find(&token) {
+                while let Some(pos) = upper_out[i..].find(&token) {
                     res.push_str(&out[i..i + pos]);
                     res.push_str(&val);
                     i += pos + token.len();
@@ -129,7 +129,12 @@ impl Config {
             match key.as_str() {
                 "wallpaper_dir" => {
                     if !val.is_empty() && !val.contains("CHANGE_ME") && !val.contains("YOUR_NAME") {
-                        let p = PathBuf::from(expand_env(val));
+                        let raw_p = PathBuf::from(expand_env(val));
+                        let p = if raw_p.is_absolute() {
+                            raw_p
+                        } else {
+                            base_dir.join(raw_p)
+                        };
                         if p.is_dir() {
                             cfg.wallpaper_dir = p;
                         }
