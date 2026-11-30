@@ -68,12 +68,12 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 
 ### Option A: Download the release (recommended)
 
-**1. Download `wallpick-v1.0.1-win64.zip`** from the [latest release](https://github.com/iam-tarique/Wallpick/releases/latest).
+**1. Download `wallpick-v1.0.3-win64.zip`** from the [latest release](https://github.com/iam-tarique/Wallpick/releases/latest).
 
 **2. (Optional) Verify the download.** Compare the printed hash with the one in `SHA256SUMS.txt` from the same release:
 
 ```powershell
-Get-FileHash .\wallpick-v1.0.1-win64.zip -Algorithm SHA256
+Get-FileHash .\wallpick-v1.0.3-win64.zip -Algorithm SHA256
 ```
 
 **3. Extract the zip to a permanent folder**, for example `C:\Tools\wallpick`.

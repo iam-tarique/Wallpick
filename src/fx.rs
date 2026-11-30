@@ -690,6 +690,17 @@ fn run_gpu_transition(
         let field_srv = d3d::create_texture_srv(&core.device, fw, fh, &field_rgba)?;
         let line_srv = d3d::create_texture_srv(&core.device, lw, lh, &line_rgba)?;
 
+        struct D3dFlushGuard(windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext);
+        impl Drop for D3dFlushGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    self.0.ClearState();
+                    self.0.Flush();
+                }
+            }
+        }
+        let _flush_guard = D3dFlushGuard(core.ctx.clone());
+
         let views = build_monitor_views(
             host.parent,
             host.rect,

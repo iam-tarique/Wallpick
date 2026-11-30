@@ -28,10 +28,10 @@ pub fn is_device_lost(hr: HRESULT) -> bool {
 }
 
 pub struct D3dCore {
-    pub device: ID3D11Device,
-    pub ctx: ID3D11DeviceContext,
-    pub dxgi_dev: IDXGIDevice,
     pub factory: IDXGIFactory2,
+    pub dxgi_dev: IDXGIDevice,
+    pub ctx: ID3D11DeviceContext,
+    pub device: ID3D11Device,
 }
 
 pub unsafe fn create_device() -> Result<D3dCore, String> {

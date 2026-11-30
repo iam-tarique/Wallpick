@@ -572,6 +572,7 @@ pub fn run_picker_with_cache(
                 {
                     if state.phase == Phase::Closing {
                         state.reopen_from_closing();
+                        launched = false;
                         let _ = SetForegroundWindow(hwnd);
                         let _ = SetFocus(hwnd);
                     } else {
@@ -722,6 +723,30 @@ pub fn run_picker_with_cache(
         }
 
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+
+        let _ = visual.SetContent(None::<&windows::core::IUnknown>);
+        let _ = target.SetRoot(
+            None::<&windows::Win32::Graphics::DirectComposition::IDCompositionVisual>,
+        );
+        let _ = dcomp.Commit();
+        let _ = dcomp.WaitForCommitCompletion();
+        core.ctx.ClearState();
+        core.ctx.Flush();
+        drop(state);
+        drop(rtv);
+        drop(backbuf);
+        drop(effect);
+        drop(visual);
+        drop(target);
+        drop(dcomp);
+        drop(swap_chain);
+        drop(cb);
+        drop(rs);
+        drop(bs);
+        drop(samp);
+        drop(vs);
+        drop(ps);
+        drop(core);
     }
 
     Ok(())
