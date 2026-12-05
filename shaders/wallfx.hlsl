@@ -161,19 +161,25 @@ float3 outline(float2 uv) {
     float2 grid = float2(sw, sh) / CELL;
     float2 cuv = (floor(uv * grid) + 0.5) / grid;
 
-    float2 cNuvCh = newUv(cuv, zCh);
-    float2 cMaskCh = tiled ? frac(cNuvCh) : saturate(cNuvCh);
-    float Ti = escena((t - 0.32) / 0.32) * 1.02 - 0.01;
-    float3 cIn = (chValid && fieldTex.SampleLevel(sampLinear, cMaskCh, 0.0).g <= Ti)
-        ? sampleImg(newTex, nuvCh)
-        : st;
+   float3 cIn = st;
+    if (inside > 0.0 && chValid) {
+        float2 cNuvCh = newUv(cuv, zCh);
+        float2 cMaskCh = tiled ? frac(cNuvCh) : saturate(cNuvCh);
+        float Ti = escena((t - 0.32) / 0.32) * 1.02 - 0.01;
+        if (fieldTex.SampleLevel(sampLinear, cMaskCh, 0.0).g <= Ti) {
+            cIn = sampleImg(newTex, nuvCh);
+        }
+    }
 
-    float2 cNuvBg = newUv(cuv, zBg);
-    float2 cMaskBg = tiled ? frac(cNuvBg) : (lb ? cuv : saturate(cNuvBg));
-    float To = escena((t - 0.45) / 0.50) * 1.02 - 0.01;
-    float3 cOut = surface(cMaskBg) <= To
-        ? sampleImg(newTex, newUv(uv, zBg))
-        : st;
+    float3 cOut = st;
+    if (inside < 1.0) {
+        float2 cNuvBg = newUv(cuv, zBg);
+        float2 cMaskBg = tiled ? frac(cNuvBg) : (lb ? cuv : saturate(cNuvBg));
+        float To = escena((t - 0.45) / 0.50) * 1.02 - 0.01;
+        if (surface(cMaskBg) <= To) {
+            cOut = sampleImg(newTex, newUv(uv, zBg));
+        }
+    }
 
     float3 c = lerp(cOut, cIn, inside);
 

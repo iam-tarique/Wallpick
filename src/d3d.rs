@@ -1,10 +1,9 @@
 use std::ffi::c_void;
 
-use windows::core::{Interface, HRESULT, PCSTR};
+use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{BOOL, HMODULE};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -82,42 +81,6 @@ pub unsafe fn create_device() -> Result<D3dCore, String> {
     })
 }
 
-pub unsafe fn compile_shader(src: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
-    let mut blob: Option<ID3DBlob> = None;
-    let mut err: Option<ID3DBlob> = None;
-    let res = D3DCompile(
-        src.as_ptr() as *const c_void,
-        src.len(),
-        None,
-        None,
-        None,
-        entry,
-        target,
-        D3DCOMPILE_OPTIMIZATION_LEVEL3,
-        0,
-        &mut blob,
-        Some(&mut err),
-    );
-    if let Err(e) = res {
-        let msg = err
-            .map(|b| {
-                let s = std::slice::from_raw_parts(
-                    b.GetBufferPointer() as *const u8,
-                    b.GetBufferSize(),
-                );
-                String::from_utf8_lossy(s).into_owned()
-            })
-            .unwrap_or_default();
-        return Err(format!("D3DCompile ({e}): {msg}"));
-    }
-    let blob = blob.unwrap();
-    let bytes = std::slice::from_raw_parts(
-        blob.GetBufferPointer() as *const u8,
-        blob.GetBufferSize(),
-    );
-    Ok(bytes.to_vec())
-}
-
 pub unsafe fn create_texture_srv(
     device: &ID3D11Device,
     w: u32,
@@ -186,6 +149,7 @@ pub unsafe fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<ID3D11B
 
 pub unsafe fn create_cull_none_rasterizer(
     device: &ID3D11Device,
+    scissor: bool,
 ) -> Result<ID3D11RasterizerState, String> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
@@ -195,7 +159,7 @@ pub unsafe fn create_cull_none_rasterizer(
         DepthBiasClamp: 0.0,
         SlopeScaledDepthBias: 0.0,
         DepthClipEnable: BOOL(1),
-        ScissorEnable: BOOL(0),
+        ScissorEnable: BOOL(i32::from(scissor)),
         MultisampleEnable: BOOL(0),
         AntialiasedLineEnable: BOOL(0),
     };
@@ -203,28 +167,6 @@ pub unsafe fn create_cull_none_rasterizer(
     device
         .CreateRasterizerState(&desc, Some(&mut rs))
         .map_err(|e| format!("CreateRasterizerState: {e}"))?;
-    Ok(rs.unwrap())
-}
-
-pub unsafe fn create_cull_none_scissor_rasterizer(
-    device: &ID3D11Device,
-) -> Result<ID3D11RasterizerState, String> {
-    let desc = D3D11_RASTERIZER_DESC {
-        FillMode: D3D11_FILL_SOLID,
-        CullMode: D3D11_CULL_NONE,
-        FrontCounterClockwise: BOOL(0),
-        DepthBias: 0,
-        DepthBiasClamp: 0.0,
-        SlopeScaledDepthBias: 0.0,
-        DepthClipEnable: BOOL(1),
-        ScissorEnable: BOOL(1),
-        MultisampleEnable: BOOL(0),
-        AntialiasedLineEnable: BOOL(0),
-    };
-    let mut rs: Option<ID3D11RasterizerState> = None;
-    device
-        .CreateRasterizerState(&desc, Some(&mut rs))
-        .map_err(|e| format!("CreateRasterizerState(scissor): {e}"))?;
     Ok(rs.unwrap())
 }
 

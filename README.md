@@ -30,13 +30,13 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 
 ## Features
 
-- **Instant DirectComposition overlay (`Ctrl + Alt + W`):** Pre-cached GPU textures, rounded cards, drop shadows, and **0% idle CPU/GPU usage**.
+- **Lightweight DirectComposition overlay (`Ctrl + Alt + W`):** Rounded cards, drop shadows, **~1.6 MB idle daemon RAM**, and **0% idle CPU/GPU usage** (the picker launches on demand and releases GPU memory on close).
 - **Real-time filename search:** Start typing immediately to filter wallpapers; `Backspace` edits, first `Esc` clears search, second `Esc` closes the picker.
-- **Two HLSL transitions (`shaders/wallfx.hlsl`):**
+- **Two precompiled HLSL transitions:**
   - **Contagion** (`1800 ms`, default): Organic 4 px pixel colonies with palette-derived glowing fronts.
   - **Outline** (`2000 ms`, automatic when a mask exists): Two-pen contour trace around the foreground subject, fill-in, and outward background dissolve.
 - **Desktop + Lock Screen sync:** Updates the desktop immediately and syncs the Windows Lock Screen asynchronously. Supports JPG, PNG, WebP, BMP, and GIF (including mismatched file extensions).
-- **Minimal footprint:** ~1.4 MB binary, portable folder layout, zero registry edits, hot-reloaded `config.ini`.
+- **Minimal footprint:** ~1.4 MB binary with shaders compiled in at build time, portable folder layout, zero registry edits, hot-reloaded `config.ini`.
 - **Optional AI cutout generator:** `scripts/update-masks.ps1` runs `rembg` (`birefnet-general-lite`) in an isolated `uv` environment—no global Python install or `PATH` changes.
 
 ---
@@ -53,7 +53,7 @@ https://github.com/user-attachments/assets/336706be-4cb8-47d5-bb7f-6e385ffa5de5
 ### Quickstart
 
 1. Download **`wallpick-v1.0.3-win64.zip`** from [Releases](https://github.com/iam-tarique/Wallpick/releases/latest) (optional: verify against `SHA256SUMS.txt` with `Get-FileHash .\wallpick-v1.0.3-win64.zip -Algorithm SHA256`).
-2. Extract the full archive to a permanent folder (e.g., `C:\Tools\wallpick`). Keep `wallpick.exe`, `shaders\`, and `spread\` together.
+2. Extract the full archive to a permanent folder (e.g., `C:\Tools\wallpick`). Keep `wallpick.exe` and `spread\` together.
 3. Run the one-time setup script from that directory:
 
 ```powershell
@@ -168,6 +168,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 | --- | --- |
 | `wallpick.exe` | Open picker standalone (delegates to daemon if running) |
 | `wallpick.exe --hotkey` | Run single-instance background hotkey listener (`Ctrl + Alt + W`) |
+| `wallpick.exe --picker` | Launch the carousel picker directly (spawned on demand by `--hotkey`) |
 | `wallpick.exe --warm-thumbs` | Build `480x270` JPG previews in `thumbs\` and prune deleted entries |
 | `wallpick.exe --apply <path>` | Run transition shader and apply wallpaper + Lock Screen sync |
 | `wallpick.exe --lockscreen <path>` | Sync image to Windows Lock Screen |
@@ -176,18 +177,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\update-masks.ps1
 
 | Path | Role |
 | --- | --- |
-| `wallpick.exe` | Main executable (~1.4 MB) |
-| `shaders\` | `wallfx.hlsl` (Contagion & Outline) and `carousel.hlsl` (picker UI) |
+| `wallpick.exe` | Main executable (~1.4 MB, includes compiled HLSL shaders) |
+| `shaders\` | HLSL shader sources (`wallfx.hlsl`, `carousel.hlsl`) — compiled into `wallpick.exe` at build time (not required at runtime) |
 | `spread\` | 12 pre-baked spread map pairs (`spread-N.png`, `spread-N-liso.png`) |
 | `scripts\` | `setup.ps1`, `uninstall.ps1`, `update-masks.ps1`, `update-masks.py` |
 | `config.ini` | User configuration (created by `setup.ps1`) |
-| `thumbs\` | Cached `480x270` card previews plus `applied_wallpaper_*` / `lockscreen_target.*` staging files |
+| `thumbs\` | Cached `480x270` card previews plus `applied_wallpaper_*` staging files (Lock Screen copies auto-delete after sync) |
 | `masks\` | Generated `-campo.png` / `-linea.png` distance/edge maps and `skipped.txt` |
 | `wallpick.log` | Runtime log (auto-rotated above 256 KB) |
 
 To rebuild thumbnails from scratch without removing active staging files:
 ```powershell
-Get-ChildItem ".\thumbs\*.jpg" -Exclude "applied_wallpaper_*", "lockscreen_target.*" | Remove-Item -Force
+Get-ChildItem ".\thumbs\*.jpg" -Exclude "applied_wallpaper_*", "lockscreen_target*" | Remove-Item -Force
 Start-Process .\wallpick.exe -ArgumentList "--warm-thumbs" -Wait
 ```
 
@@ -213,7 +214,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 | --- | --- |
 | `Ctrl + Alt + W` does nothing | Verify `wallpick.exe` is running (`Get-Process wallpick`) or re-run `setup.ps1`. Check if another app already bound `Ctrl + Alt + W` |
 | Picker opens empty | Confirm `wallpaper_dir` in `config.ini` points to an existing folder with supported image formats |
-| Log reports `missing spread maps` | Keep `spread\` and `shaders\` in the same directory as `wallpick.exe` |
+| Log reports `missing spread maps` | Keep `spread\` in the same directory as `wallpick.exe` |
 | Outline transition never triggers | Run `.\scripts\update-masks.ps1` and check that `<name>-campo.png` and `<name>-linea.png` exist in `masks\` |
 | Lock Screen doesn't update | Switch **Settings -> Personalization -> Lock screen** from Windows Spotlight to **Picture**, then inspect `wallpick.log` |
 

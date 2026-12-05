@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -20,34 +21,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{log_err, log_info, Config};
 use crate::d3d;
 use crate::hotkey::{DAEMON_CLASS, HOTKEY_ID, WM_TOGGLE_PICKER};
-use crate::media::{self, DecodedThumb};
+use crate::media;
 
 pub const CAROUSEL_CLASS: PCWSTR = w!("WallpickCarouselWnd");
 
-pub struct PickerCache {
-    pub thumbs: Vec<DecodedThumb>,
-    pub vs_bytes: Vec<u8>,
-    pub ps_bytes: Vec<u8>,
-}
-
-impl PickerCache {
-    pub fn new(base_dir: &Path, wall_dir: &Path) -> Result<Self, String> {
-        let shader_src = std::fs::read_to_string(base_dir.join("shaders").join("carousel.hlsl"))
-            .map_err(|e| format!("read shaders/carousel.hlsl: {e}"))?;
-        let (vs_bytes, ps_bytes) = unsafe {
-            let vs = d3d::compile_shader(&shader_src, s!("VSMain"), s!("vs_5_0"))?;
-            let ps = d3d::compile_shader(&shader_src, s!("PSMain"), s!("ps_5_0"))?;
-            (vs, ps)
-        };
-        let mut thumbs = Vec::new();
-        media::refresh_decoded_thumbs(base_dir, wall_dir, &mut thumbs);
-        Ok(Self {
-            thumbs,
-            vs_bytes,
-            ps_bytes,
-        })
-    }
-}
+const CAROUSEL_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carousel_vs.cso"));
+const CAROUSEL_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/carousel_ps.cso"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -160,23 +139,19 @@ impl PickerState {
         (cx - w * 0.5, cy - h * 0.5, w, h, focus)
     }
 
+    /// Zero-allocation front-most card hit test.
     fn hit_test(&self, mx: f32, my: f32) -> Option<usize> {
-        if self.filtered.is_empty() {
-            return None;
-        }
-        let mut slots: Vec<usize> = (0..self.filtered.len()).collect();
-        slots.sort_by(|&a, &b| {
-            let da = (a as f32 - self.scroll_pos).abs();
-            let db = (b as f32 - self.scroll_pos).abs();
-            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for slot in slots {
+        let mut best: Option<(usize, f32)> = None;
+        for slot in 0..self.filtered.len() {
             let (x, y, w, h, _) = self.card_rect(slot, 1.0);
             if mx >= x && mx <= x + w && my >= y && my <= y + h {
-                return Some(slot);
+                let dist = (slot as f32 - self.scroll_pos).abs();
+                if best.map(|(_, bd)| dist < bd).unwrap_or(true) {
+                    best = Some((slot, dist));
+                }
             }
         }
-        None
+        best.map(|(s, _)| s)
     }
 }
 
@@ -266,7 +241,6 @@ unsafe extern "system" fn carousel_wnd_proc(
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 if !ch.is_control() {
-                    // Only accept character if at least 1 wallpaper matches (prevents blank invisible state)
                     let mut candidate = st.search.to_ascii_lowercase();
                     candidate.push(ch.to_ascii_lowercase());
                     if st.items.iter().any(|it| it.name_lower.contains(&candidate)) {
@@ -335,20 +309,27 @@ fn ease_in_cubic(x: f32) -> f32 {
     x * x * x
 }
 
-pub fn run_picker_with_cache(
-    base_dir: &Path,
-    cfg: &Config,
-    cache: &mut PickerCache,
-) -> Result<(), String> {
+pub fn run_picker(base_dir: &Path, cfg: &Config) -> Result<(), String> {
     let open_t0 = Instant::now();
-    media::refresh_decoded_thumbs(base_dir, &cfg.wallpaper_dir, &mut cache.thumbs);
-    if cache.thumbs.is_empty() {
-        let msg = format!("no decodable wallpapers in {}", cfg.wallpaper_dir.display());
-        log_err(&msg);
-        return Err(msg);
-    }
 
     unsafe {
+        let _picker_mutex = CreateMutexW(None, false, w!("Local\\wallpick_picker_v1"))
+            .map_err(|e| format!("CreateMutexW(picker): {e}"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(existing) = FindWindowW(CAROUSEL_CLASS, PCWSTR::null()) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(existing, WM_TOGGLE_PICKER, WPARAM(0), LPARAM(0));
+                }
+            }
+            return Ok(());
+        }
+
+        // Decode cached thumbnails in parallel while D3D11 + DirectComposition initialize
+        let thumb_base = base_dir.to_path_buf();
+        let thumb_wall = cfg.wallpaper_dir.clone();
+        let thumb_handle =
+            std::thread::spawn(move || media::load_thumbs_for_picker(&thumb_base, &thumb_wall));
+
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -428,21 +409,6 @@ pub fn run_picker_with_cache(
 
         let core = d3d::create_device()?;
 
-        let mut items = Vec::with_capacity(cache.thumbs.len());
-        for th in &cache.thumbs {
-            match d3d::create_texture_srv(&core.device, th.width, th.height, &th.rgba) {
-                Ok(srv) => items.push(CardItem {
-                    path: th.path.clone(),
-                    name_lower: th.name_lower.clone(),
-                    srv,
-                }),
-                Err(e) => log_err(&format!("carousel tex skip {}: {e}", th.path.display())),
-            }
-        }
-        if items.is_empty() {
-            return Err("no GPU textures created".into());
-        }
-
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: work_w as u32,
             Height: band_h as u32,
@@ -498,20 +464,46 @@ pub fn run_picker_with_cache(
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
         core.device
-            .CreateVertexShader(&cache.vs_bytes, None, Some(&mut vs))
+            .CreateVertexShader(CAROUSEL_VS, None, Some(&mut vs))
             .map_err(|e| format!("CreateVS: {e}"))?;
         core.device
-            .CreatePixelShader(&cache.ps_bytes, None, Some(&mut ps))
+            .CreatePixelShader(CAROUSEL_PS, None, Some(&mut ps))
             .map_err(|e| format!("CreatePS: {e}"))?;
         let vs = vs.unwrap();
         let ps = ps.unwrap();
 
         let cb = d3d::create_constant_buffer::<CardUniforms>(&core.device)?;
-        let rs = d3d::create_cull_none_rasterizer(&core.device)?;
+        let rs = d3d::create_cull_none_rasterizer(&core.device, false)?;
         let bs = d3d::create_premultiplied_blend(&core.device)?;
         let samp = d3d::create_sampler(&core.device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
 
         let cur_wp = media::current_wallpaper_path(base_dir);
+
+        let thumbs = thumb_handle
+            .join()
+            .map_err(|_| "thumbnail loader thread panicked".to_string())?;
+        if thumbs.is_empty() {
+            let msg = format!("no decodable wallpapers in {}", cfg.wallpaper_dir.display());
+            log_err(&msg);
+            return Err(msg);
+        }
+
+        // Consume thumbs by value so CPU RGBA buffers are freed as soon as uploaded to GPU
+        let mut items = Vec::with_capacity(thumbs.len());
+        for th in thumbs {
+            match d3d::create_texture_srv(&core.device, th.width, th.height, &th.rgba) {
+                Ok(srv) => items.push(CardItem {
+                    path: th.path,
+                    name_lower: th.name_lower,
+                    srv,
+                }),
+                Err(e) => log_err(&format!("carousel tex skip {}: {e}", th.path.display())),
+            }
+        }
+        if items.is_empty() {
+            return Err("no GPU textures created".into());
+        }
+
         let mut state = Box::new(PickerState {
             items,
             filtered: Vec::new(),
@@ -559,10 +551,23 @@ pub fn run_picker_with_cache(
             MaxDepth: 1.0,
         };
 
+        // Bind invariant pipeline state once before the loop
+        core.ctx.RSSetViewports(Some(&[vp]));
+        core.ctx.RSSetState(&rs);
+        core.ctx.OMSetBlendState(&bs, None, 0xFFFF_FFFF);
+        core.ctx.VSSetShader(&vs, None);
+        core.ctx.PSSetShader(&ps, None);
+        core.ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
+        core.ctx
+            .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        core.ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+        core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+
         let mut last_tick = Instant::now();
         let mut last_opacity = -1.0f32;
         let mut launched = false;
         let cull_pad = shadow_pad + 10.0;
+        let mut draw_order: Vec<(usize, f32, f32, f32, f32, f32)> = Vec::with_capacity(16);
 
         loop {
             let mut msg = MSG::default();
@@ -653,27 +658,22 @@ pub fn run_picker_with_cache(
 
                 core.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 core.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-                core.ctx.RSSetViewports(Some(&[vp]));
-                core.ctx.RSSetState(&rs);
-                core.ctx.OMSetBlendState(&bs, None, 0xFFFF_FFFF);
-                core.ctx.VSSetShader(&vs, None);
-                core.ctx.PSSetShader(&ps, None);
-                core.ctx.PSSetSamplers(0, Some(&[Some(samp.clone())]));
-                core.ctx
-                    .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
-                let mut order: Vec<usize> = (0..state.filtered.len()).collect();
-                order.sort_by(|&a, &b| {
-                    let da = (a as f32 - state.scroll_pos).abs();
-                    let db = (b as f32 - state.scroll_pos).abs();
+                draw_order.clear();
+                for slot in 0..state.filtered.len() {
+                    let (x, y, w, h, focus) = state.card_rect(slot, pop_scale);
+                    if x + w + cull_pad >= 0.0 && x - cull_pad <= state.win_w {
+                        draw_order.push((slot, x, y, w, h, focus));
+                    }
+                }
+                let sp = state.scroll_pos;
+                draw_order.sort_by(|a, b| {
+                    let da = (a.0 as f32 - sp).abs();
+                    let db = (b.0 as f32 - sp).abs();
                     db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
                 });
 
-                for slot in order {
-                    let (x, y, w, h, focus) = state.card_rect(slot, pop_scale);
-                    if x + w + cull_pad < 0.0 || x - cull_pad > state.win_w {
-                        continue;
-                    }
+                for &(slot, x, y, w, h, focus) in &draw_order {
                     let item = &state.items[state.filtered[slot]];
                     let hover = if state.hovered_slot == Some(slot) { 1.0 } else { 0.0 };
                     let uniforms = CardUniforms {
@@ -700,8 +700,6 @@ pub fn run_picker_with_cache(
                         );
                         core.ctx.Unmap(&cb, 0);
                     }
-                    core.ctx.VSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                    core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
                     core.ctx
                         .PSSetShaderResources(0, Some(&[Some(item.srv.clone())]));
                     core.ctx.Draw(4, 0);
@@ -716,7 +714,6 @@ pub fn run_picker_with_cache(
                     std::thread::sleep(Duration::from_millis(16));
                 }
             } else if state.phase == Phase::Open && !scrolling {
-                // Zero CPU/GPU spin when carousel is open and stationary
                 let _ = WaitMessage();
                 last_tick = Instant::now();
             }
@@ -732,21 +729,6 @@ pub fn run_picker_with_cache(
         let _ = dcomp.WaitForCommitCompletion();
         core.ctx.ClearState();
         core.ctx.Flush();
-        drop(state);
-        drop(rtv);
-        drop(backbuf);
-        drop(effect);
-        drop(visual);
-        drop(target);
-        drop(dcomp);
-        drop(swap_chain);
-        drop(cb);
-        drop(rs);
-        drop(bs);
-        drop(samp);
-        drop(vs);
-        drop(ps);
-        drop(core);
     }
 
     Ok(())
@@ -764,12 +746,11 @@ pub fn run_picker_standalone(base_dir: &Path, cfg: &Config) -> Result<(), String
         }
         if let Ok(existing) = FindWindowW(CAROUSEL_CLASS, PCWSTR::null()) {
             if !existing.0.is_null() {
-                let _ = PostMessageW(existing, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(existing, WM_TOGGLE_PICKER, WPARAM(0), LPARAM(0));
                 return Ok(());
             }
         }
     }
 
-    let mut cache = PickerCache::new(base_dir, &cfg.wallpaper_dir)?;
-    run_picker_with_cache(base_dir, cfg, &mut cache)
+    run_picker(base_dir, cfg)
 }

@@ -1,7 +1,10 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static APP_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -13,24 +16,30 @@ pub struct Config {
     pub outline_color: Option<[f32; 3]>,
 }
 
-pub fn app_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join("shaders").exists() {
-                return dir.to_path_buf();
-            }
-            // Dev mode: target/release/wallpick.exe -> workspace root
-            if let Some(target_dir) = dir.parent() {
-                if let Some(ws) = target_dir.parent() {
-                    if ws.join("shaders").exists() {
-                        return ws.to_path_buf();
+fn has_assets(dir: &Path) -> bool {
+    dir.join("spread").exists() || dir.join("shaders").exists()
+}
+
+pub fn app_dir() -> &'static Path {
+    APP_DIR
+        .get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    if has_assets(dir) {
+                        return dir.to_path_buf();
                     }
+                    // Dev mode: target/release/wallpick.exe -> workspace root
+                    if let Some(ws) = dir.parent().and_then(|t| t.parent()) {
+                        if has_assets(ws) {
+                            return ws.to_path_buf();
+                        }
+                    }
+                    return dir.to_path_buf();
                 }
             }
-            return dir.to_path_buf();
-        }
-    }
-    PathBuf::from(".")
+            PathBuf::from(".")
+        })
+        .as_path()
 }
 
 pub fn log_line(level: &str, msg: &str) {
@@ -66,10 +75,10 @@ fn expand_env(raw: &str) -> String {
     let mut out = raw.to_string();
     for key in ["USERPROFILE", "HOMEPATH", "LOCALAPPDATA", "APPDATA"] {
         let token = format!("%{key}%");
-        if out.to_ascii_uppercase().contains(&token) {
+        let upper_out = out.to_ascii_uppercase();
+        if upper_out.contains(&token) {
             if let Ok(val) = std::env::var(key) {
                 let mut res = String::with_capacity(out.len() + val.len());
-                let upper_out = out.to_ascii_uppercase();
                 let mut i = 0;
                 while let Some(pos) = upper_out[i..].find(&token) {
                     res.push_str(&out[i..i + pos]);
@@ -86,10 +95,7 @@ fn expand_env(raw: &str) -> String {
 
 fn parse_hex_color(s: &str) -> Option<[f32; 3]> {
     let t = s.trim().trim_start_matches('#');
-    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    if t.len() != 6 {
+    if t.len() != 6 || t.eq_ignore_ascii_case("auto") {
         return None;
     }
     let r = u8::from_str_radix(&t[0..2], 16).ok()?;
@@ -109,16 +115,17 @@ impl Config {
             outline_color: None,
         };
 
-        let ini_path = base_dir.join("config.ini");
-        let Ok(raw) = std::fs::read_to_string(&ini_path) else {
+        let Ok(raw) = std::fs::read_to_string(base_dir.join("config.ini")) else {
             return cfg;
         };
 
-        // Strip UTF-8 BOM from Notepad edits
-        let text = raw.trim_start_matches('\u{feff}');
-        for line in text.lines() {
+        for line in raw.trim_start_matches('\u{feff}').lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with('[')
+            {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
@@ -160,9 +167,7 @@ impl Config {
                         cfg.duration_ms = n.clamp(300, 6000);
                     }
                 }
-                "outline_color" => {
-                    cfg.outline_color = parse_hex_color(val);
-                }
+                "outline_color" => cfg.outline_color = parse_hex_color(val),
                 _ => {}
             }
         }
@@ -170,7 +175,6 @@ impl Config {
     }
 
     pub fn transition_duration_ms(&self, is_outline: bool) -> u64 {
-        // 1:1 pocket-dots defaults: 1800ms contagion, 2000ms outline
         if is_outline && self.duration_ms == 1800 {
             2000
         } else {

@@ -27,18 +27,23 @@ fn main() {
     }
 
     let base_dir = app_dir();
-    let cfg = Config::load(&base_dir);
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     let result = match args.first().map(|s| s.as_str()) {
-        Some("--hotkey") => hotkey::run_daemon(&base_dir),
+        Some("--hotkey") => hotkey::run_daemon(),
+        Some("--picker") => {
+            let cfg = Config::load(base_dir);
+            carousel::run_picker(base_dir, &cfg)
+        }
         Some("--warm-thumbs") => {
-            media::warm_thumbnails(&base_dir, &cfg.wallpaper_dir);
+            let cfg = Config::load(base_dir);
+            media::warm_thumbnails(base_dir, &cfg.wallpaper_dir);
             Ok(())
         }
         Some("--apply") => {
             if let Some(p) = args.get(1) {
-                fx::apply_wallpaper(&base_dir, &cfg, &PathBuf::from(p))
+                let cfg = Config::load(base_dir);
+                fx::apply_wallpaper(base_dir, &cfg, &PathBuf::from(p))
             } else {
                 Err("--apply requires a wallpaper path".into())
             }
@@ -59,7 +64,10 @@ fn main() {
                 Err("--lockscreen requires an image path".into())
             }
         }
-        None => carousel::run_picker_standalone(&base_dir, &cfg),
+        None => {
+            let cfg = Config::load(base_dir);
+            carousel::run_picker_standalone(base_dir, &cfg)
+        }
         Some(other) => Err(format!("unknown argument: {other}")),
     };
 

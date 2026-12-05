@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use image::imageops::FilterType;
 use image::metadata::Orientation;
@@ -57,19 +58,23 @@ impl Default for WallpaperStyle {
 pub struct DecodedThumb {
     pub path: PathBuf,
     pub name_lower: String,
-    pub mtime: Option<SystemTime>,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
 }
 
-pub fn get_desktop_wallpaper_style() -> WallpaperStyle {
+/// Queries Windows desktop wallpaper fit, background color, and optionally per-monitor paths
+/// in a single COM session.
+pub fn query_desktop_state(include_monitors: bool) -> (WallpaperStyle, Vec<(RECT, PathBuf)>) {
+    let mut style = WallpaperStyle::default();
+    let mut monitors = Vec::new();
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let res = unsafe {
+
+    unsafe {
         let wp: Result<IDesktopWallpaper, _> =
             CoCreateInstance(&DesktopWallpaper, Option::<&IUnknown>::None, CLSCTX_ALL);
-        wp.map(|w| {
-            let fit = match w.GetPosition() {
+        if let Ok(w) = wp {
+            style.fit = match w.GetPosition() {
                 Ok(p) if p == DWPOS_FIT => WallpaperFit::Fit,
                 Ok(p) if p == DWPOS_STRETCH => WallpaperFit::Stretch,
                 Ok(p) if p == DWPOS_CENTER => WallpaperFit::Center,
@@ -78,70 +83,53 @@ pub fn get_desktop_wallpaper_style() -> WallpaperStyle {
                 Ok(p) if p == DWPOS_FILL => WallpaperFit::Fill,
                 _ => WallpaperFit::Fill,
             };
-            let bg_rgb = match w.GetBackgroundColor() {
-                Ok(c) => {
-                    let v = c.0;
-                    [
-                        (v & 0xFF) as f32 / 255.0,
-                        ((v >> 8) & 0xFF) as f32 / 255.0,
-                        ((v >> 16) & 0xFF) as f32 / 255.0,
-                    ]
-                }
-                Err(_) => [0.0, 0.0, 0.0],
-            };
-            WallpaperStyle { fit, bg_rgb }
-        })
-    };
-    if com_ok {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    res.unwrap_or_default()
-}
+            if let Ok(c) = w.GetBackgroundColor() {
+                let v = c.0;
+                style.bg_rgb = [
+                    (v & 0xFF) as f32 / 255.0,
+                    ((v >> 8) & 0xFF) as f32 / 255.0,
+                    ((v >> 16) & 0xFF) as f32 / 255.0,
+                ];
+            }
 
-pub fn get_monitor_wallpapers() -> Vec<(RECT, PathBuf)> {
-    let mut out = Vec::new();
-    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    unsafe {
-        let wp: Result<IDesktopWallpaper, _> =
-            CoCreateInstance(&DesktopWallpaper, Option::<&IUnknown>::None, CLSCTX_ALL);
-        if let Ok(w) = wp {
-            if let Ok(count) = w.GetMonitorDevicePathCount() {
-                for idx in 0..count {
-                    let Ok(id_pw) = w.GetMonitorDevicePathAt(idx) else {
-                        continue;
-                    };
-                    if !id_pw.0.is_null() {
-                        let id_pcw = PCWSTR(id_pw.0);
-                        if let Ok(rect) = w.GetMonitorRECT(id_pcw) {
-                            if let Ok(wp_pw) = w.GetWallpaper(id_pcw) {
-                                if !wp_pw.0.is_null() {
-                                    if let Ok(s) = wp_pw.to_string() {
-                                        let trimmed = s.trim();
-                                        if !trimmed.is_empty() {
-                                            let p = PathBuf::from(trimmed);
-                                            if p.is_file() && !is_staged_wallpaper_name(&p) {
-                                                out.push((rect, p));
+            if include_monitors {
+                if let Ok(count) = w.GetMonitorDevicePathCount() {
+                    for idx in 0..count {
+                        let Ok(id_pw) = w.GetMonitorDevicePathAt(idx) else {
+                            continue;
+                        };
+                        if !id_pw.0.is_null() {
+                            let id_pcw = PCWSTR(id_pw.0);
+                            if let Ok(rect) = w.GetMonitorRECT(id_pcw) {
+                                if let Ok(wp_pw) = w.GetWallpaper(id_pcw) {
+                                    if !wp_pw.0.is_null() {
+                                        if let Ok(s) = wp_pw.to_string() {
+                                            let trimmed = s.trim();
+                                            if !trimmed.is_empty() {
+                                                let p = PathBuf::from(trimmed);
+                                                if p.is_file() && !is_staged_wallpaper_name(&p) {
+                                                    monitors.push((rect, p));
+                                                }
                                             }
                                         }
+                                        CoTaskMemFree(Some(wp_pw.0 as *const c_void));
                                     }
-                                    CoTaskMemFree(Some(wp_pw.0 as *const c_void));
                                 }
                             }
+                            CoTaskMemFree(Some(id_pw.0 as *const c_void));
                         }
-                        CoTaskMemFree(Some(id_pw.0 as *const c_void));
                     }
                 }
             }
         }
     }
+
     if com_ok {
         unsafe {
             CoUninitialize();
         }
     }
-    out
+    (style, monitors)
 }
 
 pub fn is_candidate_image(path: &Path) -> bool {
@@ -164,11 +152,36 @@ pub fn list_wallpapers(dir: &Path) -> Vec<PathBuf> {
         .filter(|p| p.is_file() && is_candidate_image(p))
         .collect();
     files.sort_by(|a, b| {
-        let sa = a.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
-        let sb = b.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let sa = a
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let sb = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
         sa.cmp(&sb)
     });
     files
+}
+
+fn decode_from_reader(
+    reader: ImageReader<BufReader<File>>,
+    path: &Path,
+) -> Result<DynamicImage, String> {
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("decoder {}: {e}", path.display()))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("decode {}: {e}", path.display()))?;
+    img.apply_orientation(orientation);
+    if img.width() == 0 || img.height() == 0 {
+        return Err(format!("zero-dimension image: {}", path.display()));
+    }
+    Ok(img)
 }
 
 fn decode_oriented_image(path: &Path) -> Result<DynamicImage, String> {
@@ -176,22 +189,11 @@ fn decode_oriented_image(path: &Path) -> Result<DynamicImage, String> {
     if meta.len() == 0 {
         return Err(format!("empty image file: {}", path.display()));
     }
-
-    let mut decoder = ImageReader::open(path)
+    let reader = ImageReader::open(path)
         .map_err(|e| format!("open {}: {e}", path.display()))?
         .with_guessed_format()
-        .map_err(|e| format!("guess format {}: {e}", path.display()))?
-        .into_decoder()
-        .map_err(|e| format!("decoder {}: {e}", path.display()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut img = DynamicImage::from_decoder(decoder)
-        .map_err(|e| format!("decode {}: {e}", path.display()))?;
-    img.apply_orientation(orientation);
-
-    if img.width() == 0 || img.height() == 0 {
-        return Err(format!("zero-dimension image: {}", path.display()));
-    }
-    Ok(img)
+        .map_err(|e| format!("guess format {}: {e}", path.display()))?;
+    decode_from_reader(reader, path)
 }
 
 pub fn load_rgba_with_orig_size(path: &Path) -> Result<(u32, u32, u32, u32, Vec<u8>), String> {
@@ -200,7 +202,7 @@ pub fn load_rgba_with_orig_size(path: &Path) -> Result<(u32, u32, u32, u32, Vec<
     if MAX_GPU_TEX_DIM > 0 && (orig_w > MAX_GPU_TEX_DIM || orig_h > MAX_GPU_TEX_DIM) {
         img = img.resize(MAX_GPU_TEX_DIM, MAX_GPU_TEX_DIM, FilterType::Triangle);
     }
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     if w == 0 || h == 0 {
         return Err(format!("invalid decoded dimensions: {}", path.display()));
@@ -213,139 +215,149 @@ pub fn load_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, rgba))
 }
 
+/// Fast path for Wallpick's own cached JPEG thumbnails (known format, already oriented and sized).
+fn load_cached_thumb_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let img = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
+        .map_err(|e| format!("decode thumb {}: {e}", path.display()))?;
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Err(format!("zero-dimension thumb: {}", path.display()));
+    }
+    Ok((w, h, rgba.into_raw()))
+}
+
 pub fn thumb_path_for(thumbs_dir: &Path, src: &Path) -> PathBuf {
     let name = src.file_name().unwrap_or_default().to_string_lossy();
     thumbs_dir.join(format!("{name}.jpg"))
 }
 
-pub fn ensure_thumbnail(thumbs_dir: &Path, src: &Path) -> Result<PathBuf, String> {
-    let _ = std::fs::create_dir_all(thumbs_dir);
-    let dst = thumb_path_for(thumbs_dir, src);
-
-    if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::metadata(&dst)) {
-        if sm.len() == 0 {
-            return Err(format!("empty source image: {}", src.display()));
-        }
+fn thumb_is_fresh(src: &Path, dst: &Path) -> Result<bool, String> {
+    let sm = std::fs::metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    if sm.len() == 0 {
+        return Err(format!("empty source image: {}", src.display()));
+    }
+    if let Ok(dm) = std::fs::metadata(dst) {
         if dm.len() > 0 {
             if let (Ok(st), Ok(dt)) = (sm.modified(), dm.modified()) {
                 if dt >= st {
-                    return Ok(dst);
+                    return Ok(true);
                 }
             }
         }
     }
+    Ok(false)
+}
 
+fn generate_thumb(thumbs_dir: &Path, src: &Path, dst: &Path) -> Result<DynamicImage, String> {
     let img = decode_oriented_image(src)?;
-    let resized = img.resize_to_fill(THUMB_W, THUMB_H, FilterType::Triangle).to_rgb8();
+    let resized = img.resize_to_fill(THUMB_W, THUMB_H, FilterType::Triangle);
     let tmp = thumbs_dir.join(format!(
         "{}.{}.tmp.jpg",
         src.file_name().unwrap_or_default().to_string_lossy(),
         std::process::id()
     ));
     resized
+        .to_rgb8()
         .save_with_format(&tmp, ImageFormat::Jpeg)
         .map_err(|e| format!("thumb save {}: {e}", tmp.display()))?;
-    let _ = std::fs::rename(&tmp, &dst).or_else(|_| {
-        let _ = std::fs::remove_file(&dst);
-        std::fs::rename(&tmp, &dst)
+    let _ = std::fs::rename(&tmp, dst).or_else(|_| {
+        let _ = std::fs::remove_file(dst);
+        std::fs::rename(&tmp, dst)
     });
-    Ok(dst)
+    Ok(resized)
 }
 
-/// Decodes missing/changed thumbnails in parallel across CPU cores while reusing cached entries.
-pub fn refresh_decoded_thumbs(
-    base_dir: &Path,
-    wall_dir: &Path,
-    cache: &mut Vec<DecodedThumb>,
-) {
+/// Loads all carousel thumbnails in parallel across CPU cores, leaving 1 core free
+/// for the main thread's D3D11/DirectComposition initialization.
+pub fn load_thumbs_for_picker(base_dir: &Path, wall_dir: &Path) -> Vec<DecodedThumb> {
     let thumbs_dir = base_dir.join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
     let files = list_wallpapers(wall_dir);
-
-    let mut old_map = std::collections::HashMap::with_capacity(cache.len());
-    for item in cache.drain(..) {
-        old_map.insert(item.path.clone(), item);
+    if files.is_empty() {
+        return Vec::new();
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(4)
+        .min(files.len())
+        .max(1);
+    let chunk_size = files.len().div_ceil(threads);
     let mut slots: Vec<Option<DecodedThumb>> = (0..files.len()).map(|_| None).collect();
-    let mut to_decode: Vec<(usize, PathBuf, Option<SystemTime>)> = Vec::new();
 
-    for (idx, path) in files.iter().enumerate() {
-        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        if let Some(existing) = old_map.remove(path) {
-            if existing.mtime == mtime {
-                slots[idx] = Some(existing);
-                continue;
-            }
-        }
-        to_decode.push((idx, path.clone(), mtime));
-    }
-
-    if !to_decode.is_empty() {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(to_decode.len())
-            .max(1);
-        let chunk_size = to_decode.len().div_ceil(threads);
-        let decoded_all: Vec<(usize, Option<DecodedThumb>)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for chunk in to_decode.chunks(chunk_size) {
-                let td = &thumbs_dir;
-                handles.push(s.spawn(move || {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (idx, path, mtime) in chunk {
-                        let res = ensure_thumbnail(td, path).and_then(|tp| load_rgba(&tp));
-                        match res {
-                            Ok((width, height, rgba)) => {
-                                let name_lower = path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .to_ascii_lowercase();
-                                local.push((
-                                    *idx,
-                                    Some(DecodedThumb {
-                                        path: path.clone(),
-                                        name_lower,
-                                        mtime: *mtime,
-                                        width,
-                                        height,
-                                        rgba,
-                                    }),
-                                ));
-                            }
-                            Err(e) => {
-                                log_err(&format!("thumb skip {}: {e}", path.display()));
-                                local.push((*idx, None));
-                            }
+    let decoded_all: Vec<(usize, Option<DecodedThumb>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for (chunk_idx, chunk) in files.chunks(chunk_size).enumerate() {
+            let td = &thumbs_dir;
+            let base_idx = chunk_idx * chunk_size;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (offset, path) in chunk.iter().enumerate() {
+                    let dst = thumb_path_for(td, path);
+                    let res = match thumb_is_fresh(path, &dst) {
+                        Ok(true) => load_cached_thumb_rgba(&dst).or_else(|_| {
+                            generate_thumb(td, path, &dst).map(|img| {
+                                let rgba = img.into_rgba8();
+                                let (w, h) = rgba.dimensions();
+                                (w, h, rgba.into_raw())
+                            })
+                        }),
+                        Ok(false) => generate_thumb(td, path, &dst).map(|img| {
+                            let rgba = img.into_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            (w, h, rgba.into_raw())
+                        }),
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok((width, height, rgba)) => {
+                            let name_lower = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_ascii_lowercase();
+                            local.push((
+                                base_idx + offset,
+                                Some(DecodedThumb {
+                                    path: path.clone(),
+                                    name_lower,
+                                    width,
+                                    height,
+                                    rgba,
+                                }),
+                            ));
+                        }
+                        Err(e) => {
+                            log_err(&format!("thumb skip {}: {e}", path.display()));
+                            local.push((base_idx + offset, None));
                         }
                     }
-                    local
-                }));
-            }
-            let mut merged = Vec::with_capacity(to_decode.len());
-            for h in handles {
-                if let Ok(v) = h.join() {
-                    merged.extend(v);
                 }
-            }
-            merged
-        });
-
-        for (idx, item) in decoded_all {
-            slots[idx] = item;
+                local
+            }));
         }
-    }
+        let mut merged = Vec::with_capacity(files.len());
+        for h in handles {
+            if let Ok(v) = h.join() {
+                merged.extend(v);
+            }
+        }
+        merged
+    });
 
-    cache.extend(slots.into_iter().flatten());
+    for (idx, item) in decoded_all {
+        slots[idx] = item;
+    }
+    slots.into_iter().flatten().collect()
 }
 
 pub fn warm_thumbnails(base_dir: &Path, wall_dir: &Path) -> (usize, usize) {
     let thumbs_dir = base_dir.join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
     let files = list_wallpapers(wall_dir);
-    let mut valid_thumbs = HashSet::new();
+    let mut valid_thumbs = HashSet::with_capacity(files.len());
     for f in &files {
         let tp = thumb_path_for(&thumbs_dir, f);
         if let Some(name) = tp.file_name() {
@@ -353,24 +365,31 @@ pub fn warm_thumbnails(base_dir: &Path, wall_dir: &Path) -> (usize, usize) {
         }
     }
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(files.len().max(1));
-    let chunk_size = files.len().max(1).div_ceil(threads);
     let (ok, failed) = if files.is_empty() {
         (0, 0)
     } else {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(files.len())
+            .max(1);
+        let chunk_size = files.len().div_ceil(threads);
         std::thread::scope(|s| {
-            let mut handles = Vec::new();
+            let mut handles = Vec::with_capacity(threads);
             for chunk in files.chunks(chunk_size) {
                 let td = &thumbs_dir;
                 handles.push(s.spawn(move || {
                     let mut ok_c = 0usize;
                     let mut fail_c = 0usize;
                     for f in chunk {
-                        match ensure_thumbnail(td, f) {
-                            Ok(_) => ok_c += 1,
+                        let dst = thumb_path_for(td, f);
+                        let res = match thumb_is_fresh(f, &dst) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => generate_thumb(td, f, &dst).map(|_| ()),
+                            Err(e) => Err(e),
+                        };
+                        match res {
+                            Ok(()) => ok_c += 1,
                             Err(e) => {
                                 fail_c += 1;
                                 log_err(&format!("warm-thumbs skipped {}: {e}", f.display()));
@@ -472,7 +491,7 @@ pub fn prepare_system_apply_path(base_dir: &Path, src: &Path) -> Result<PathBuf,
         return Ok(src.to_path_buf());
     }
 
-    let img = decode_oriented_image(src)?.to_rgb8();
+    let img = decode_from_reader(reader, src)?.into_rgb8();
     let thumbs_dir = base_dir.join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
 
@@ -499,20 +518,44 @@ pub fn prepare_system_apply_path(base_dir: &Path, src: &Path) -> Result<PathBuf,
     Ok(staged)
 }
 
+fn stage_lockscreen_file(src: &Path, dst_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let reader = ImageReader::open(src)
+        .map_err(|e| format!("open lockscreen image {}: {e}", src.display()))?
+        .with_guessed_format()
+        .map_err(|e| format!("probe lockscreen format {}: {e}", src.display()))?;
+
+    match reader.format() {
+        Some(ImageFormat::Jpeg) => {
+            let dst = dst_dir.join(format!("{prefix}_{ms}_{pid}.jpg"));
+            std::fs::copy(src, &dst).map_err(|e| format!("copy lockscreen jpg: {e}"))?;
+            Ok(dst)
+        }
+        Some(ImageFormat::Png) => {
+            let dst = dst_dir.join(format!("{prefix}_{ms}_{pid}.png"));
+            std::fs::copy(src, &dst).map_err(|e| format!("copy lockscreen png: {e}"))?;
+            Ok(dst)
+        }
+        _ => {
+            let img = decode_from_reader(reader, src)?.into_rgb8();
+            let dst = dst_dir.join(format!("{prefix}_{ms}_{pid}.jpg"));
+            img.save_with_format(&dst, ImageFormat::Jpeg)
+                .map_err(|e| format!("encode lockscreen jpg: {e}"))?;
+            Ok(dst)
+        }
+    }
+}
+
 /// Copies or converts the image to a uniquely named JPEG/PNG for async Lock Screen sync.
-/// A fresh path on every switch prevents Windows' Lock Screen cache (OriginalFile_*)
-/// from reusing stale images when a static filename is overwritten.
 pub fn prepare_lockscreen_copy(base_dir: &Path, staged_path: &Path) -> PathBuf {
     let thumbs_dir = base_dir.join("thumbs");
     let _ = std::fs::create_dir_all(&thumbs_dir);
 
     let now = std::time::SystemTime::now();
-    let ms = now
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let pid = std::process::id();
-
     if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -534,43 +577,8 @@ pub fn prepare_lockscreen_copy(base_dir: &Path, staged_path: &Path) -> PathBuf {
         }
     }
 
-    if let Ok(reader) = image::ImageReader::open(staged_path) {
-        if let Ok(reader) = reader.with_guessed_format() {
-            match reader.format() {
-                Some(image::ImageFormat::Jpeg) => {
-                    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.jpg"));
-                    if std::fs::copy(staged_path, &dst).is_ok() {
-                        return dst;
-                    }
-                }
-                Some(image::ImageFormat::Png) => {
-                    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.png"));
-                    if std::fs::copy(staged_path, &dst).is_ok() {
-                        return dst;
-                    }
-                }
-                _ => {
-                    if let Ok(img) = decode_oriented_image(staged_path) {
-                        let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.jpg"));
-                        if img.to_rgb8().save_with_format(&dst, image::ImageFormat::Jpeg).is_ok() {
-                            return dst;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let ext = staged_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("jpg");
-    let dst = thumbs_dir.join(format!("lockscreen_target_{ms}_{pid}.{ext}"));
-    if std::fs::copy(staged_path, &dst).is_ok() {
-        dst
-    } else {
-        staged_path.to_path_buf()
-    }
+    stage_lockscreen_file(staged_path, &thumbs_dir, "lockscreen_target")
+        .unwrap_or_else(|_| staged_path.to_path_buf())
 }
 
 /// Resolves the true active desktop wallpaper (respecting external Windows Settings changes).
@@ -629,47 +637,16 @@ pub fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
 }
 
 pub fn set_lock_screen(path: &Path) -> Result<(), String> {
-    let mut temp_to_remove: Option<PathBuf> = None;
     let is_prepared = path
         .file_name()
         .map(|n| n.to_string_lossy().starts_with("lockscreen_target_"))
         .unwrap_or(false);
 
-    let target_path = if is_prepared {
-        path.to_path_buf()
+    let (target_path, temp_to_remove) = if is_prepared {
+        (path.to_path_buf(), Some(path.to_path_buf()))
     } else {
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let pid = std::process::id();
-        let tmp_dir = std::env::temp_dir();
-        let reader = image::ImageReader::open(path)
-            .map_err(|e| format!("open lockscreen image {}: {e}", path.display()))?
-            .with_guessed_format()
-            .map_err(|e| format!("probe lockscreen format {}: {e}", path.display()))?;
-        let staged = match reader.format() {
-            Some(image::ImageFormat::Jpeg) => {
-                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.jpg"));
-                std::fs::copy(path, &dst).map_err(|e| format!("copy lockscreen jpg: {e}"))?;
-                dst
-            }
-            Some(image::ImageFormat::Png) => {
-                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.png"));
-                std::fs::copy(path, &dst).map_err(|e| format!("copy lockscreen png: {e}"))?;
-                dst
-            }
-            _ => {
-                let img = decode_oriented_image(path)?;
-                let dst = tmp_dir.join(format!("wallpick_lockscreen_{ms}_{pid}.jpg"));
-                img.to_rgb8()
-                    .save_with_format(&dst, image::ImageFormat::Jpeg)
-                    .map_err(|e| format!("encode lockscreen jpg: {e}"))?;
-                dst
-            }
-        };
-        temp_to_remove = Some(staged.clone());
-        staged
+        let staged = stage_lockscreen_file(path, &std::env::temp_dir(), "wallpick_lockscreen")?;
+        (staged.clone(), Some(staged))
     };
 
     let abs = std::fs::canonicalize(&target_path).unwrap_or(target_path);
@@ -709,9 +686,6 @@ pub fn set_lock_screen(path: &Path) -> Result<(), String> {
     res
 }
 
-/// Matches Windows Explorer's TranscodedWallpaper downscale cap:
-/// if min(w, h) exceeds the virtual screen's longest side, Windows scales
-/// the image down proportionally so min(w, h) == max_cap before Center/Tile framing.
 pub fn windows_transcoded_dims(iw: u32, ih: u32, max_cap: u32) -> (u32, u32) {
     let min_side = iw.min(ih);
     if max_cap > 0 && min_side > max_cap {

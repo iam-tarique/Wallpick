@@ -1,21 +1,23 @@
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    RegisterClassExW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_HOTKEY, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetMessageW,
+    PostMessageW, RegisterClassExW, TranslateMessage, HWND_MESSAGE, MSG, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_HOTKEY, WNDCLASSEXW,
 };
 
-use crate::carousel::{self, PickerCache};
-use crate::config::{log_err, log_info, Config};
+use crate::carousel::CAROUSEL_CLASS;
+use crate::config::{log_err, log_info};
 
 pub const DAEMON_CLASS: PCWSTR = w!("WallpickDaemonMsgWnd");
 pub const HOTKEY_ID: i32 = 1;
@@ -30,7 +32,7 @@ unsafe extern "system" fn daemon_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-pub fn run_daemon(base_dir: &Path) -> Result<(), String> {
+pub fn run_daemon() -> Result<(), String> {
     unsafe {
         let _mutex = CreateMutexW(None, false, w!("Local\\wallpick_hotkey_daemon_v1"))
             .map_err(|e| format!("CreateMutexW: {e}"))?;
@@ -65,7 +67,6 @@ pub fn run_daemon(base_dir: &Path) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW(daemon): {e}"))?;
 
-        // Retry hotkey registration for early-boot reliability before Explorer shell settles
         let mut bound = false;
         let mut last_err = String::new();
         for attempt in 1..=15 {
@@ -93,24 +94,23 @@ pub fn run_daemon(base_dir: &Path) -> Result<(), String> {
             return Err(last_err);
         }
 
-        // Pre-warm compiled carousel shader + decoded thumbnails in RAM so Ctrl+Alt+W opens instantly
-        let t0 = Instant::now();
-        let cfg_init = Config::load(base_dir);
-        let mut cache = PickerCache::new(base_dir, &cfg_init.wallpaper_dir)?;
-        log_info(&format!(
-            "hotkey daemon ready (Ctrl+Alt+W) | pre-cached {} thumbs in {} ms",
-            cache.thumbs.len(),
-            t0.elapsed().as_millis()
-        ));
+        log_info("hotkey daemon ready (Ctrl+Alt+W)");
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if (msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID)
                 || msg.message == WM_TOGGLE_PICKER
             {
-                let cfg = Config::load(base_dir);
-                if let Err(e) = carousel::run_picker_with_cache(base_dir, &cfg, &mut cache) {
-                    log_err(&format!("carousel error: {e}"));
+                if let Ok(existing) = FindWindowW(CAROUSEL_CLASS, PCWSTR::null()) {
+                    if !existing.0.is_null() {
+                        let _ = PostMessageW(existing, WM_TOGGLE_PICKER, WPARAM(0), LPARAM(0));
+                        continue;
+                    }
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Err(e) = Command::new(exe).arg("--picker").spawn() {
+                        log_err(&format!("failed to spawn --picker: {e}"));
+                    }
                 }
                 continue;
             }

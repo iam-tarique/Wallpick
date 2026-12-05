@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::{s, w, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -24,6 +24,9 @@ use crate::media::{self, WallpaperFit};
 
 pub const FX_OVERLAY_CLASS: PCWSTR = w!("WallpickFxOverlayWnd");
 static FX_CANCEL: AtomicBool = AtomicBool::new(false);
+
+const WALLFX_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wallfx_vs.cso"));
+const WALLFX_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wallfx_ps.cso"));
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -72,9 +75,7 @@ impl Drop for MutexGuard {
 }
 
 fn apply_seq_path(base_dir: &Path) -> PathBuf {
-    let thumbs_dir = base_dir.join("thumbs");
-    let _ = std::fs::create_dir_all(&thumbs_dir);
-    thumbs_dir.join("apply_seq.txt")
+    base_dir.join("thumbs").join("apply_seq.txt")
 }
 
 fn read_apply_ticket(base_dir: &Path) -> u64 {
@@ -85,6 +86,7 @@ fn read_apply_ticket(base_dir: &Path) -> u64 {
 }
 
 fn claim_apply_ticket(base_dir: &Path) -> u64 {
+    let _ = std::fs::create_dir_all(base_dir.join("thumbs"));
     let _guard = unsafe {
         CreateMutexW(None, false, w!("Local\\wallpick_ticket_v1"))
             .ok()
@@ -182,8 +184,6 @@ unsafe fn resolve_desktop_host() -> Result<DesktopHost, String> {
         Some(&mut msg_res),
     );
 
-    // 1. Classic Win10 / Win11 23H2 path: SHELLDLL_DefView sits in a top-level WorkerW,
-    //    and an empty WorkerW sibling immediately follows it behind the desktop icons.
     let mut search = WorkerSearch {
         progman,
         workerw: None,
@@ -193,7 +193,6 @@ unsafe fn resolve_desktop_host() -> Result<DesktopHost, String> {
         LPARAM(&mut search as *mut WorkerSearch as isize),
     );
 
-    // Fallback trigger for older Win10 builds if WorkerW wasn't spawned yet and Progman isn't raised
     if search.workerw.is_none() {
         let progman_has_child_ww =
             FindWindowExW(progman, HWND::default(), w!("WorkerW"), PCWSTR::null())
@@ -231,7 +230,6 @@ unsafe fn resolve_desktop_host() -> Result<DesktopHost, String> {
         }
     }
 
-    // 2. Win11 24H2+ raised desktop (and Win10 without animations): SHELLDLL_DefView stays in Progman.
     let def_view = FindWindowExW(progman, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null())
         .map_err(|e| format!("FindWindowExW(SHELLDLL_DefView): {e}"))?;
     let mut pr = RECT::default();
@@ -474,19 +472,13 @@ fn run_gpu_transition(
         return Ok((false, None));
     }
 
-    let style = media::get_desktop_wallpaper_style();
     let (is_outline, field_path, line_path) = pick_maps(base_dir, new_path)?;
     let host = unsafe { resolve_desktop_host()? };
     let sw = (host.rect.right - host.rect.left).max(1) as u32;
     let sh = (host.rect.bottom - host.rect.top).max(1) as u32;
     let mon_rects = unsafe { get_monitor_rects(host.rect) };
+    let (style, per_mon_wps) = media::query_desktop_state(mon_rects.len() > 1);
 
-    // Resolve per-monitor old wallpapers (deduplicated so identical monitors decode once)
-    let per_mon_wps = if mon_rects.len() > 1 {
-        media::get_monitor_wallpapers()
-    } else {
-        Vec::new()
-    };
     let mut unique_old_paths: Vec<PathBuf> = vec![old_path.to_path_buf()];
     let mut rect_old_idx: Vec<usize> = Vec::with_capacity(mon_rects.len());
     for &mr in &mon_rects {
@@ -554,9 +546,6 @@ fn run_gpu_transition(
         return Ok((false, None));
     }
 
-    let shader_src = std::fs::read_to_string(base_dir.join("shaders").join("wallfx.hlsl"))
-        .map_err(|e| format!("read shaders/wallfx.hlsl: {e}"))?;
-
     let seed = (SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| (d.as_nanos() % 100_000) as f32)
@@ -574,7 +563,6 @@ fn run_gpu_transition(
         };
         let _ = RegisterClassExW(&wc);
 
-        // Match WS_EX_NOREDIRECTIONBITMAP to the host parent (Win11 24H2 Progman uses it; Win10 WorkerW does not)
         let parent_ex = GetWindowLongPtrW(host.parent, GWL_EXSTYLE) as u32;
         let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         if (parent_ex & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
@@ -660,28 +648,26 @@ fn run_gpu_transition(
             .map_err(|e| format!("CreateRenderTargetView: {e}"))?;
         let rtv = rtv.unwrap();
 
-        let vs_bytes = d3d::compile_shader(&shader_src, s!("VSMain"), s!("vs_5_0"))?;
-        let ps_bytes = d3d::compile_shader(&shader_src, s!("PSMain"), s!("ps_5_0"))?;
         let mut vs: Option<ID3D11VertexShader> = None;
         let mut ps: Option<ID3D11PixelShader> = None;
         core.device
-            .CreateVertexShader(&vs_bytes, None, Some(&mut vs))
+            .CreateVertexShader(WALLFX_VS, None, Some(&mut vs))
             .map_err(|e| format!("CreateVS: {e}"))?;
         core.device
-            .CreatePixelShader(&ps_bytes, None, Some(&mut ps))
+            .CreatePixelShader(WALLFX_PS, None, Some(&mut ps))
             .map_err(|e| format!("CreatePS: {e}"))?;
         let vs = vs.unwrap();
         let ps = ps.unwrap();
 
         let cb = d3d::create_constant_buffer::<FxUniforms>(&core.device)?;
-        let rs = d3d::create_cull_none_scissor_rasterizer(&core.device)?;
+        let rs = d3d::create_cull_none_rasterizer(&core.device, true)?;
         let samp_lin = d3d::create_sampler(&core.device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
         let samp_pt = d3d::create_sampler(&core.device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
 
         let mut old_srvs: Vec<ID3D11ShaderResourceView> = Vec::with_capacity(old_imgs.len());
-        for (idx, opt_img) in old_imgs.iter().enumerate() {
+        for (idx, opt_img) in old_imgs.into_iter().enumerate() {
             if let Some((w, h, rgba)) = opt_img {
-                old_srvs.push(d3d::create_texture_srv(&core.device, *w, *h, rgba)?);
+                old_srvs.push(d3d::create_texture_srv(&core.device, w, h, &rgba)?);
             } else if idx > 0 {
                 old_srvs.push(old_srvs[0].clone());
             }
@@ -690,7 +676,12 @@ fn run_gpu_transition(
         let field_srv = d3d::create_texture_srv(&core.device, fw, fh, &field_rgba)?;
         let line_srv = d3d::create_texture_srv(&core.device, lw, lh, &line_rgba)?;
 
-        struct D3dFlushGuard(windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext);
+        // Release 30-90 MB of CPU pixel buffers immediately after GPU upload
+        drop(new_rgba);
+        drop(field_rgba);
+        drop(line_rgba);
+
+        struct D3dFlushGuard(ID3D11DeviceContext);
         impl Drop for D3dFlushGuard {
             fn drop(&mut self) {
                 unsafe {
@@ -721,20 +712,40 @@ fn run_gpu_transition(
             if style.fit == WallpaperFit::Tile { 1.0 } else { 0.0 },
         ];
         let clear_rgba = [style.bg_rgb[0], style.bg_rgb[1], style.bg_rgb[2], 1.0];
+        let multi_view = views.len() > 1;
+
+        // Bind invariant pipeline state once before the frame loop
+        core.ctx.RSSetState(&rs);
+        core.ctx.VSSetShader(&vs, None);
+        core.ctx.PSSetShader(&ps, None);
+        core.ctx
+            .PSSetSamplers(0, Some(&[Some(samp_lin.clone()), Some(samp_pt.clone())]));
+        core.ctx
+            .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+        if !multi_view {
+            let mv = &views[0];
+            let old_srv = old_srvs.get(mv.old_idx).unwrap_or(&old_srvs[0]);
+            core.ctx.RSSetViewports(Some(&[mv.vp]));
+            core.ctx.RSSetScissorRects(Some(&[mv.scissor]));
+            core.ctx.PSSetShaderResources(
+                0,
+                Some(&[
+                    Some(old_srv.clone()),
+                    Some(new_srv.clone()),
+                    Some(field_srv.clone()),
+                    Some(line_srv.clone()),
+                ]),
+            );
+        }
 
         let draw_frame = |t: f32| -> Result<(), String> {
             core.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            core.ctx.ClearRenderTargetView(&rtv, &clear_rgba);
-            core.ctx.RSSetState(&rs);
-            core.ctx.VSSetShader(&vs, None);
-            core.ctx.PSSetShader(&ps, None);
-            core.ctx
-                .PSSetSamplers(0, Some(&[Some(samp_lin.clone()), Some(samp_pt.clone())]));
-            core.ctx
-                .IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if multi_view {
+                core.ctx.ClearRenderTargetView(&rtv, &clear_rgba);
+            }
 
             for mv in &views {
-                let old_srv = old_srvs.get(mv.old_idx).unwrap_or(&old_srvs[0]);
                 let uniforms = FxUniforms {
                     p0: [t, mode_f, mv.w, mv.h],
                     p1: [fw as f32, fh as f32, lw as f32, lh as f32],
@@ -752,18 +763,20 @@ fn run_gpu_transition(
                 std::ptr::copy_nonoverlapping(&uniforms, mapped.pData as *mut FxUniforms, 1);
                 core.ctx.Unmap(&cb, 0);
 
-                core.ctx.RSSetViewports(Some(&[mv.vp]));
-                core.ctx.RSSetScissorRects(Some(&[mv.scissor]));
-                core.ctx.PSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
-                core.ctx.PSSetShaderResources(
-                    0,
-                    Some(&[
-                        Some(old_srv.clone()),
-                        Some(new_srv.clone()),
-                        Some(field_srv.clone()),
-                        Some(line_srv.clone()),
-                    ]),
-                );
+                if multi_view {
+                    let old_srv = old_srvs.get(mv.old_idx).unwrap_or(&old_srvs[0]);
+                    core.ctx.RSSetViewports(Some(&[mv.vp]));
+                    core.ctx.RSSetScissorRects(Some(&[mv.scissor]));
+                    core.ctx.PSSetShaderResources(
+                        0,
+                        Some(&[
+                            Some(old_srv.clone()),
+                            Some(new_srv.clone()),
+                            Some(field_srv.clone()),
+                            Some(line_srv.clone()),
+                        ]),
+                    );
+                }
                 core.ctx.Draw(3, 0);
             }
 
@@ -782,11 +795,11 @@ fn run_gpu_transition(
             return Ok((false, None));
         }
 
-        // 1. Commit two opaque t=0.0 frames (exact old wallpaper) to DWM
+        // 1. Commit two opaque t=0.0 frames to DWM
         draw_frame(0.0)?;
         draw_frame(0.0)?;
 
-        // 2. Stage (if WebP/GIF) and apply SPI_SETDESKWALLPAPER concurrently while animation runs
+        // 2. Stage and apply SPI_SETDESKWALLPAPER concurrently while animation runs
         let spi_done = Arc::new(AtomicBool::new(false));
         let spi_flag = spi_done.clone();
         let bg_base = base_dir.to_path_buf();
@@ -808,20 +821,29 @@ fn run_gpu_transition(
             res
         });
 
-        // Save current.txt immediately so reopening the picker right away pre-selects the new wallpaper
         media::save_current_wallpaper(base_dir, new_path);
 
-        // 3. Play full 1:1 pocket-dots shader immediately without waiting on Explorer's SPI queue
+        // 3. Play animation with throttled disk ticket checks (instant cancel via FX_CANCEL)
         let dur_ms = cfg.transition_duration_ms(is_outline);
         let duration = Duration::from_millis(dur_ms);
         let t_start = Instant::now();
+        let mut last_ticket_check = t_start;
         let mut spi_done_at: Option<Instant> = None;
         let mut spi_ms: u128 = 0;
+        let mut canceled_early = false;
 
         loop {
             pump_messages();
-            if FX_CANCEL.load(Ordering::SeqCst) || is_superseded(base_dir, ticket) {
+            if FX_CANCEL.load(Ordering::SeqCst) {
+                canceled_early = true;
                 break;
+            }
+            if last_ticket_check.elapsed() >= Duration::from_millis(150) {
+                last_ticket_check = Instant::now();
+                if is_superseded(base_dir, ticket) {
+                    canceled_early = true;
+                    break;
+                }
             }
             if spi_done_at.is_none() && spi_done.load(Ordering::SeqCst) {
                 spi_done_at = Some(Instant::now());
@@ -834,17 +856,44 @@ fn run_gpu_transition(
                 ((Instant::now() - t_start).as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
             if let Err(e) = draw_frame(t) {
                 log_err(&format!("fx frame interrupted (completing cleanly): {e}"));
+                canceled_early = true;
                 break;
             }
             ensure_z_order(hwnd, host.def_view);
 
             if t >= 1.0 {
+                // Fill second swapchain buffer with crisp final frame, then hold at 0% GPU
+                let _ = draw_frame(1.0);
+                break;
+            }
+        }
+
+        // 4. Hold static final frame until Explorer settles without spinning the GPU
+        if !canceled_early {
+            let mut last_settle_check = Instant::now();
+            loop {
+                pump_messages();
+                if FX_CANCEL.load(Ordering::SeqCst) {
+                    break;
+                }
+                if last_settle_check.elapsed() >= Duration::from_millis(150) {
+                    last_settle_check = Instant::now();
+                    if is_superseded(base_dir, ticket) {
+                        break;
+                    }
+                }
+                if spi_done_at.is_none() && spi_done.load(Ordering::SeqCst) {
+                    spi_done_at = Some(Instant::now());
+                    spi_ms = spi_t0.elapsed().as_millis();
+                }
                 let settled = spi_done_at
                     .map(|done| done.elapsed() >= Duration::from_millis(900))
                     .unwrap_or(false);
                 if settled || spi_t0.elapsed() >= Duration::from_secs(6) {
                     break;
                 }
+                ensure_z_order(hwnd, host.def_view);
+                std::thread::sleep(Duration::from_millis(16));
             }
         }
 
@@ -887,7 +936,6 @@ pub fn apply_wallpaper(base_dir: &Path, cfg: &Config, target_path: &Path) -> Res
 
     let my_ticket = claim_apply_ticket(base_dir);
 
-    // Signal any currently playing transition to stop immediately
     unsafe {
         cancel_active_transition();
     }
@@ -943,9 +991,7 @@ pub fn apply_wallpaper(base_dir: &Path, cfg: &Config, target_path: &Path) -> Res
     }
 
     if is_superseded(base_dir, my_ticket) {
-        log_info(&format!(
-            "apply superseded after fx (ticket={my_ticket})"
-        ));
+        log_info(&format!("apply superseded after fx (ticket={my_ticket})"));
         return Ok(());
     }
 
@@ -962,7 +1008,6 @@ pub fn apply_wallpaper(base_dir: &Path, cfg: &Config, target_path: &Path) -> Res
     media::save_current_wallpaper(base_dir, target_path);
     drop(_mutex_guard);
 
-    // Spawn Lock Screen sync detached so --apply exits immediately at animation end (0ms tail lag)
     let lock_copy = media::prepare_lockscreen_copy(base_dir, &final_staged);
     if let Ok(exe) = std::env::current_exe() {
         if let Err(e) = Command::new(exe).arg("--lockscreen").arg(&lock_copy).spawn() {
